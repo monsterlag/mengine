@@ -24,18 +24,19 @@ High-throughput C++20/CUDA inference engine for **Meta Muse Glimmer 1.5 (30B den
 
 ## Performance (NVIDIA RTX 5090, CUDA 13.4, Default v2 Oblique Abliterated NVFP4 + DFlash-2)
 
-Measured with `mengine-bench` (`model-abliterated`, `kld_ans=0.01272`, `kld_ood=0.00144`, `JBB-50=0/50`, NVFP4 global KV, Blackwell `TM=128` W4A4 prefill + 1-pass SMEM quantizer, concurrent-stream DFlash-2 context overlap, Lookup-Skip):
+Measured with `mengine-bench` (`model-abliterated`, `kld_ans=0.01272`, `kld_ood=0.00144`, `JBB-50=0/50`, NVFP4 global KV, Blackwell 2D TMA W4A4/W4A8 prefill + register-resident quantizer, 2-stage `cp.async` NVFP4 KV attention, concurrent-stream DFlash-2 context overlap, Lookup-Skip):
 
 | Workload | Mode | Throughput | Notes |
 |---|---|---|---|
-| Prefill `pp512`–`pp4096` | `w4a4_mlp=on` | **9,283 – 11,015 tok/s** | Peak `11.02K tok/s` (`TM=128` W4A4 + 1-pass SMEM quantizer) |
-| Prefill `pp8192` | `w4a4_mlp=on` | **10,582 tok/s** | Sustained multi-chunk (`+21.1%` over baseline) |
-| Multi-turn `coding-turn2` prefill | `w4a4_mlp=on` | **1,171 tok/s** | `T>=17` 2-term HW FP4 (`+44.2%` over baseline) |
-| Decode `tg256` | `spec=none` (plain) | **98.0 tok/s** | `0`-spill 96-reg BF16-MMA (`kWarps=8` on `down_proj`/`ctx_kv`) |
-| Coding chat (`turn1` / `turn2`) | `spec=auto` (DFlash-2) | **391.1 / 248.6 tok/s** | `3.99 / 3.47 tok/round` lossless (opt-in verify trees via `MENGINE_SPEC_TREE=1`) |
-| Continuation `tg256` | `spec=auto` (DFlash-2 + Lookup) | **609.3 tok/s** | `8.12 tok/round` lossless |
-| 8K retrieval `pp8192+tg128` | `spec=auto` (Lookup-Skip) | **1,118.1 tok/s** | `15.88 tok/round` (skips DFlash-2 draft when Lookup is confident) |
-| Startup + CUDA graph warmup | Full 30B + DFlash-2 | **2.13 s** | `14.60` target + `1.74` DFlash-2 + `1.03` state/ws GiB VRAM |
+| Prefill `pp512`–`pp4096` | `w4a4_mlp=on` | **13,589 – 16,364 tok/s** | Peak `16.36K tok/s` (2D TMA `256x128 s3` W4A4 + `128x128 s3` W4A8) |
+| Prefill `pp8192` | `w4a4_mlp=on` | **15,445 tok/s** | Sustained multi-chunk (`+46.0%` over Round 1) |
+| Prefill `pp32768` | `w4a4_mlp=on` | **12,562 tok/s** | Long-context TMA + 2-stage `cp.async` NVFP4 KV (`+33.5%`) |
+| Multi-turn `coding-turn2` prefill | `w4a4_mlp=on` | **1,236 tok/s** | `T>=17` 2-term HW FP4 (`+5.6%` over Round 1) |
+| Decode `tg256` | `spec=none` (plain) | **96.9 tok/s** | `0`-spill 96-reg BF16-MMA (`kWarps=8` on `gate_up`/`down_proj`/`ctx_kv`) |
+| Coding chat (`turn1` / `turn2`) | `spec=auto` (DFlash-2) | **481.6 – 650.5 / 267.8 tok/s** | `3.4–6.5 tok/round` lossless (`warp_sum` fix + 12-warp DFlash BF16) |
+| Continuation `tg256` | `spec=auto` (DFlash-2 + Lookup) | **766.0 – 917.2 tok/s** | `9.55–11.59 tok/round` lossless |
+| 8K retrieval `pp8192+tg128` | `spec=auto` (Lookup-Skip) | **15,372 pp / 1,179 tg tok/s** | `15.88 tok/round` (skips DFlash-2 draft when Lookup is confident) |
+| Startup + CUDA graph warmup | Full 30B + DFlash-2 | **2.12 s** | `14.60` target + `1.74` DFlash-2 + `1.03` state/ws GiB VRAM |
 
 Verified layer-by-layer against FP32-dequantized PyTorch (`tools/verify_pytorch_ref.py`): bit-exact `T=14 == T=1` target parity (`res_rms diff = 0.0032`), 15/15 DFlash-2 unary top-1 matches, and 12/15 exact `CandidateSelector` drafts.
 
