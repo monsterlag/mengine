@@ -228,8 +228,8 @@ void test_nvfp4_gemms(std::mt19937& rng) {
         std::printf("[linear W4A16 T=%d] cos=%.6f rel=%.5f\n", T, cos, rel);
         check_cond(cos > 0.9995f && rel < 0.03f, "nvfp4_linear W4A16 accuracy");
 
-        // W4A4 path (uses 1-term FP4 MMA for T>16 on Blackwell)
-        if (T == 64) {
+        // W4A4 path (uses 1-term FP4 MMA for T>16 on Blackwell, including TMA at T=300!)
+        if (T == 64 || T == 300) {
             nvfp4_linear_bf16(d_x, w.view(), T, d_out, true, &scratch, nullptr);
             CUDA_CHECK(cudaDeviceSynchronize());
             got_bf = download(d_out, std::size_t(T) * N);

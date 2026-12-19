@@ -793,8 +793,43 @@ __global__ __launch_bounds__(256) void dflash_topk16_stage1_kernel(
 
     unsigned long long top16 = 0ull;
     float thresh_f           = -CUDART_INF_F;
-    for (int chunk = beg + warp * 32; chunk < end; chunk += 256) {
-        const int v   = chunk + lane;
+    // Vectorized float4 fast path (4x fewer load instructions per row on 12.1 MB logits!).
+    // All loops use warp-uniform bounds so __any_sync(0xffffffffu, ...) never diverges.
+    const int vec_beg = (beg + 3) & ~3;
+    const int vec_end = end & ~3;
+    if (vec_beg > beg) {
+        const int v   = beg + warp * 32 + lane;
+        const bool in = (v < vec_beg);
+        const float x = in ? rptr[v] : -CUDART_INF_F;
+        if (__any_sync(0xffffffffu, in && x >= thresh_f)) {
+            const unsigned long long key = (in && x >= thresh_f) ? score_id_order_key(x, v) : 0ull;
+            top16                        = warp_merge_top16(top16, key, lane);
+            const unsigned long long tu  = __shfl_sync(0xffffffffu, top16, 15);
+            thresh_f = (tu == 0ull) ? -CUDART_INF_F : score_from_order_key(tu);
+        }
+    }
+    for (int chunk = vec_beg + warp * 128; chunk < vec_end; chunk += 1024) {
+        const int v0  = chunk + lane * 4;
+        const bool in = (v0 < vec_end);
+        float4 xf     = make_float4(-CUDART_INF_F, -CUDART_INF_F, -CUDART_INF_F, -CUDART_INF_F);
+        if (in) { xf = *reinterpret_cast<const float4*>(rptr + v0); }
+        const float mx4 = fmaxf(fmaxf(xf.x, xf.y), fmaxf(xf.z, xf.w));
+        if (__any_sync(0xffffffffu, in && mx4 >= thresh_f)) {
+            const float xs[4] = {xf.x, xf.y, xf.z, xf.w};
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                if (__any_sync(0xffffffffu, in && xs[i] >= thresh_f)) {
+                    const unsigned long long key =
+                        (in && xs[i] >= thresh_f) ? score_id_order_key(xs[i], v0 + i) : 0ull;
+                    top16                       = warp_merge_top16(top16, key, lane);
+                    const unsigned long long tu = __shfl_sync(0xffffffffu, top16, 15);
+                    thresh_f = (tu == 0ull) ? -CUDART_INF_F : score_from_order_key(tu);
+                }
+            }
+        }
+    }
+    if (end > vec_end) {
+        const int v   = vec_end + warp * 32 + lane;
         const bool in = (v < end);
         const float x = in ? rptr[v] : -CUDART_INF_F;
         if (__any_sync(0xffffffffu, in && x >= thresh_f)) {

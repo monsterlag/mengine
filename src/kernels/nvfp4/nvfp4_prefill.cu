@@ -917,8 +917,10 @@ __global__ __launch_bounds__(256, 2) void nvfp4_mma_gemm_m128_blackwell_kernel(
 // weight repacking: row-major [T, K/16] / [N, K/16] scales load 2 K-tiles (16 B) per even step.
 struct alignas(128) Nvfp4TmaDescs {
     CUtensorMap a_c;
+    CUtensorMap a_c_lo;
     CUtensorMap b_c;
     CUtensorMap a_s;
+    CUtensorMap a_s_lo;
     CUtensorMap b_s;
 };
 
@@ -977,14 +979,17 @@ __device__ __forceinline__ void tma_load_2d(void* dst, const CUtensorMap* map, i
                  : "memory");
 }
 
+template <int BM, int BN, int Stages, bool TwoTerm = false>
+struct alignas(1024) Nvfp4TmaSmem;
+
 template <int BM, int BN, int Stages>
-struct alignas(128) Nvfp4TmaSmem {
-    union alignas(128) Scratch {
+struct alignas(1024) Nvfp4TmaSmem<BM, BN, Stages, false> {
+    union alignas(1024) Scratch {
         struct {
-            alignas(128) std::uint8_t a_c[Stages][BM * 64];
-            alignas(128) std::uint8_t b_c[Stages][BN * 64];
-            alignas(16) std::uint8_t a_s[2][BM * 16];
-            alignas(16) std::uint8_t b_s[2][BN * 16];
+            alignas(1024) std::uint8_t a_c[Stages][BM * 64];
+            alignas(1024) std::uint8_t b_c[Stages][BN * 64];
+            alignas(128) std::uint8_t a_s[2][BM * 16];
+            alignas(128) std::uint8_t b_s[2][BN * 16];
         } t;
         std::uint16_t out[BM * (BN + 8)];
     } sc;
@@ -992,13 +997,30 @@ struct alignas(128) Nvfp4TmaSmem {
     alignas(8) std::uint64_t empty[Stages];
 };
 
-template <int BM, int BN, int Stages, Nvfp4OutMode Mode>
+template <int BM, int BN, int Stages>
+struct alignas(1024) Nvfp4TmaSmem<BM, BN, Stages, true> {
+    union alignas(1024) Scratch {
+        struct {
+            alignas(1024) std::uint8_t a_c[Stages][BM * 64];
+            alignas(1024) std::uint8_t a_c_lo[Stages][BM * 64];
+            alignas(1024) std::uint8_t b_c[Stages][BN * 64];
+            alignas(128) std::uint8_t a_s[2][BM * 16];
+            alignas(128) std::uint8_t a_s_lo[2][BM * 16];
+            alignas(128) std::uint8_t b_s[2][BN * 16];
+        } t;
+        std::uint16_t out[BM * (BN + 8)];
+    } sc;
+    alignas(8) std::uint64_t full[Stages];
+    alignas(8) std::uint64_t empty[Stages];
+};
+
+template <int BM, int BN, int Stages, Nvfp4OutMode Mode, bool TwoTerm = false>
 __global__ __launch_bounds__(384, 1) void nvfp4_w4a4_tma_ws_kernel(
     const __grid_constant__ Nvfp4TmaDescs desc, const float* __restrict__ a_s2, float w_scale2,
     std::int32_t T, std::int32_t N, std::int32_t K, OutputTargets out) {
 #if MENGINE_HAS_DEVICE_NVFP4
-    extern __shared__ __align__(128) unsigned char sraw[];
-    auto& sm = *reinterpret_cast<Nvfp4TmaSmem<BM, BN, Stages>*>(sraw);
+    extern __shared__ __align__(1024) unsigned char sraw[];
+    auto& sm = *reinterpret_cast<Nvfp4TmaSmem<BM, BN, Stages, TwoTerm>*>(sraw);
 
     constexpr int kProdThr = 128;
     constexpr int kConsThr = 256;
@@ -1031,8 +1053,8 @@ __global__ __launch_bounds__(384, 1) void nvfp4_w4a4_tma_ws_kernel(
     if (threadIdx.x < kProdThr) {
         asm volatile("setmaxnreg.dec.sync.aligned.u32 40;" : : : "memory");
         if (threadIdx.x == 0) {
-            constexpr std::uint32_t kCBytes = BM * 64 + BN * 64;
-            constexpr std::uint32_t kSBytes = BM * 16 + BN * 16;
+            constexpr std::uint32_t kCBytes = (TwoTerm ? 2 : 1) * BM * 64 + BN * 64;
+            constexpr std::uint32_t kSBytes = (TwoTerm ? 2 : 1) * BM * 16 + BN * 16;
 #pragma unroll 1
             for (int kt = 0; kt < k_tiles; ++kt) {
                 const int st            = kt % Stages;
@@ -1041,10 +1063,17 @@ __global__ __launch_bounds__(384, 1) void nvfp4_w4a4_tma_ws_kernel(
                 const bool lsc = (kt & 1) == 0;
                 tma_mbar_tx(&sm.full[st], lsc ? (kCBytes + kSBytes) : kCBytes);
                 tma_load_2d(sm.sc.t.a_c[st], &desc.a_c, kt * 64, m0, &sm.full[st]);
+                if constexpr (TwoTerm) {
+                    tma_load_2d(sm.sc.t.a_c_lo[st], &desc.a_c_lo, kt * 64, m0, &sm.full[st]);
+                }
                 tma_load_2d(sm.sc.t.b_c[st], &desc.b_c, kt * 64, n0, &sm.full[st]);
                 if (lsc) {
                     const int sbuf = (kt >> 1) & 1;
                     tma_load_2d(sm.sc.t.a_s[sbuf], &desc.a_s, (kt >> 1) * 16, m0, &sm.full[st]);
+                    if constexpr (TwoTerm) {
+                        tma_load_2d(sm.sc.t.a_s_lo[sbuf], &desc.a_s_lo, (kt >> 1) * 16, m0,
+                                    &sm.full[st]);
+                    }
                     tma_load_2d(sm.sc.t.b_s[sbuf], &desc.b_s, (kt >> 1) * 16, n0, &sm.full[st]);
                 }
             }
@@ -1108,6 +1137,29 @@ __global__ __launch_bounds__(384, 1) void nvfp4_w4a4_tma_ws_kernel(
                     mma_nvfp4_e4m3(acc[mm][nn][0], acc[mm][nn][1], acc[mm][nn][2], acc[mm][nn][3],
                                    af[mm][0], af[mm][1], af[mm][2], af[mm][3], bf[nn][0], bf[nn][1],
                                    asf[mm], bsf[nn]);
+                }
+            }
+            if constexpr (TwoTerm) {
+                unsigned aflo[kMM][4], asflo[kMM];
+#pragma unroll
+                for (int mm = 0; mm < kMM; ++mm) {
+                    const int r  = wm * kWarpM + mm * 16 + a_row_o;
+                    const int lb = kk * 32 + a_col_b;
+                    const int pb = ((lb >> 4) ^ ((r >> 1) & 3)) * 16 + (lb & 15);
+                    ldmatrix_x4(aflo[mm][0], aflo[mm][1], aflo[mm][2], aflo[mm][3],
+                                smem_addr(sm.sc.t.a_c_lo[st] + r * 64 + pb));
+                    const int sr = wm * kWarpM + mm * 16 + sfa_r;
+                    asflo[mm]    = *reinterpret_cast<const unsigned*>(
+                        sm.sc.t.a_s_lo[sbuf] + sr * 16 + shalf + kk * 4);
+                }
+#pragma unroll
+                for (int mm = 0; mm < kMM; ++mm) {
+#pragma unroll
+                    for (int nn = 0; nn < kMN; ++nn) {
+                        mma_nvfp4_e4m3(acc[mm][nn][0], acc[mm][nn][1], acc[mm][nn][2],
+                                       acc[mm][nn][3], aflo[mm][0], aflo[mm][1], aflo[mm][2],
+                                       aflo[mm][3], bf[nn][0], bf[nn][1], asflo[mm], bsf[nn]);
+                    }
                 }
             }
         }
@@ -1193,13 +1245,13 @@ __global__ __launch_bounds__(384, 1) void nvfp4_w4a4_tma_ws_kernel(
 #endif
 }
 
-template <int BM, int BN, int Stages, Nvfp4OutMode Mode>
+template <int BM, int BN, int Stages, Nvfp4OutMode Mode, bool TwoTerm = false>
 static inline void launch_tma_w4a4(const Nvfp4ActScratch& sc, const Nvfp4Matrix& w, std::int32_t T,
                                    OutputTargets out, cudaStream_t stream) {
     static bool attr_set = false;
-    constexpr std::size_t kSmem = sizeof(Nvfp4TmaSmem<BM, BN, Stages>);
+    constexpr std::size_t kSmem = sizeof(Nvfp4TmaSmem<BM, BN, Stages, TwoTerm>);
     if (!attr_set) {
-        CUDA_CHECK(cudaFuncSetAttribute(nvfp4_w4a4_tma_ws_kernel<BM, BN, Stages, Mode>,
+        CUDA_CHECK(cudaFuncSetAttribute(nvfp4_w4a4_tma_ws_kernel<BM, BN, Stages, Mode, TwoTerm>,
                                         cudaFuncAttributeMaxDynamicSharedMemorySize,
                                         static_cast<int>(kSmem)));
         attr_set = true;
@@ -1217,9 +1269,102 @@ static inline void launch_tma_w4a4(const Nvfp4ActScratch& sc, const Nvfp4Matrix&
                               CU_TENSOR_MAP_L2_PROMOTION_L2_128B);
     d.b_s = make_nvfp4_tma_2d(w.scales, w.K / 16, w.N, w.K / 16, 16, BN, CU_TENSOR_MAP_SWIZZLE_NONE,
                               w_l2p);
-    nvfp4_w4a4_tma_ws_kernel<BM, BN, Stages, Mode>
+    if constexpr (TwoTerm) {
+        d.a_c_lo = make_nvfp4_tma_2d(sc.a_lo, w.K / 2, T, w.K / 2, 64, BM,
+                                     CU_TENSOR_MAP_SWIZZLE_64B, CU_TENSOR_MAP_L2_PROMOTION_L2_128B);
+        d.a_s_lo = make_nvfp4_tma_2d(sc.s_lo, w.K / 16, T, w.K / 16, 16, BM,
+                                     CU_TENSOR_MAP_SWIZZLE_NONE, CU_TENSOR_MAP_L2_PROMOTION_L2_128B);
+    }
+    nvfp4_w4a4_tma_ws_kernel<BM, BN, Stages, Mode, TwoTerm>
         <<<dim3(unsigned(n_tiles), unsigned(m_tiles)), dim3(384), kSmem, stream>>>(
             d, sc.scale2, w.scale2, T, w.N, w.K, out);
+}
+
+// Register-resident 1-pass quantizer for K == 6656 (416 threads = 13 warps, 1 NVFP4 block/thread):
+// Zero loop, zero dynamic SMEM, zero pass-2 load!
+template <bool TwoTerm>
+__global__ __launch_bounds__(416) void quantize_act_416_kernel(
+    const __nv_bfloat16* __restrict__ src, std::int32_t T, std::uint8_t* __restrict__ c_hi,
+    std::uint8_t* __restrict__ c_lo, std::uint8_t* __restrict__ s_hi,
+    std::uint8_t* __restrict__ s_lo, float* __restrict__ scale2) {
+    __shared__ float wmax[13];
+    constexpr int kK      = 6656;
+    constexpr int kBlocks = kK / 16; // 416
+    const int row         = static_cast<int>(blockIdx.x);
+    if (row >= T) return;
+    const int b    = static_cast<int>(threadIdx.x);
+    const int warp = b >> 5;
+    const int lane = b & 31;
+
+    pdl_wait();
+    pdl_trigger();
+    const uint4* p = reinterpret_cast<const uint4*>(pdl_coherent(src) +
+                                                    static_cast<std::size_t>(row) * kK + (b << 4));
+    const uint4 q0 = p[0];
+    const uint4 q1 = p[1];
+    const std::uint32_t ws[8] = {q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w};
+    float v[16];
+    float bmax = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        v[2 * i + 0] = bf_lo(ws[i]);
+        v[2 * i + 1] = bf_hi(ws[i]);
+        bmax         = fmaxf(bmax, fmaxf(fabsf(v[2 * i + 0]), fabsf(v[2 * i + 1])));
+    }
+    const float wm = warp_max_f(bmax);
+    if (lane == 0) wmax[warp] = wm;
+    __syncthreads();
+    float rmax = (lane < 13) ? wmax[lane] : 0.0f;
+#pragma unroll
+    for (int off = 8; off > 0; off >>= 1) rmax = fmaxf(rmax, __shfl_xor_sync(0xffffffffu, rmax, off));
+    rmax = __shfl_sync(0xffffffffu, rmax, 0);
+
+    const float s2 = rmax > 0.0f ? (rmax / (6.0f * 448.0f)) : 0.0f;
+    if (b == 0) scale2[row] = s2;
+
+    const std::size_t crow_off = static_cast<std::size_t>(row) * (kK >> 1);
+    const std::size_t srow_off = static_cast<std::size_t>(row) * kBlocks;
+    const float raw_hi = (s2 > 0.0f && bmax > 0.0f) ? fmaxf(0x1p-9f, bmax / (6.0f * s2)) : 0.0f;
+    const std::uint8_t sh = __nv_cvt_float_to_fp8(raw_hi, __NV_SATFINITE, __NV_E4M3);
+    s_hi[srow_off + b]    = sh;
+    const float eff_hi    = float2_from_e4m3x2(static_cast<std::uint16_t>(sh)).x * s2;
+    const float inv_hi    = eff_hi > 0.0f ? (1.0f / eff_hi) : 0.0f;
+
+    std::uint8_t bhi[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        bhi[i] = quant_e2m1_pair(v[2 * i] * inv_hi, v[2 * i + 1] * inv_hi);
+    }
+    uint2 out_hi;
+    std::memcpy(&out_hi, bhi, 8);
+    *reinterpret_cast<uint2*>(c_hi + crow_off + b * 8) = out_hi;
+
+    if constexpr (TwoTerm) {
+        float rem[16];
+        float rmax_b = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const std::uint32_t dec_u = bf16x2_from_e2m1x2(bhi[i]);
+            const float2 dq = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&dec_u));
+            rem[2 * i + 0]  = v[2 * i + 0] - dq.x * eff_hi;
+            rem[2 * i + 1]  = v[2 * i + 1] - dq.y * eff_hi;
+            rmax_b          = fmaxf(rmax_b, fmaxf(fabsf(rem[2 * i + 0]), fabsf(rem[2 * i + 1])));
+        }
+        const float raw_lo =
+            (s2 > 0.0f && rmax_b > 0.0f) ? fmaxf(0x1p-9f, rmax_b / (6.0f * s2)) : 0.0f;
+        const std::uint8_t sl = __nv_cvt_float_to_fp8(raw_lo, __NV_SATFINITE, __NV_E4M3);
+        s_lo[srow_off + b]    = sl;
+        const float eff_lo    = float2_from_e4m3x2(static_cast<std::uint16_t>(sl)).x * s2;
+        const float inv_lo    = eff_lo > 0.0f ? (1.0f / eff_lo) : 0.0f;
+        std::uint8_t blo[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            blo[i] = quant_e2m1_pair(rem[2 * i] * inv_lo, rem[2 * i + 1] * inv_lo);
+        }
+        uint2 out_lo;
+        std::memcpy(&out_lo, blo, 8);
+        *reinterpret_cast<uint2*>(c_lo + crow_off + b * 8) = out_lo;
+    }
 }
 
 // ------------------------------------------------------------------ Dispatch Helper
@@ -1233,8 +1378,13 @@ void launch_prefill_mode(const __nv_bfloat16* x, const Nvfp4Matrix& w, std::int3
                         scratch->scale2 != nullptr;
     const std::size_t q_smem = (w.K <= 20480) ? static_cast<std::size_t>(w.K) * 2 : 0;
     if (hw_fp4 && use_w4a4) {
-        quantize_act_nvfp4_kernel<false><<<dim3(unsigned(T)), 256, q_smem, stream>>>(
-            x, T, w.K, scratch->a_hi, nullptr, scratch->s_hi, nullptr, scratch->scale2);
+        if (w.K == 6656) {
+            quantize_act_416_kernel<false><<<dim3(unsigned(T)), 416, 0, stream>>>(
+                x, T, scratch->a_hi, nullptr, scratch->s_hi, nullptr, scratch->scale2);
+        } else {
+            quantize_act_nvfp4_kernel<false><<<dim3(unsigned(T)), 256, q_smem, stream>>>(
+                x, T, w.K, scratch->a_hi, nullptr, scratch->s_hi, nullptr, scratch->scale2);
+        }
         CUDA_CHECK(cudaGetLastError());
         if (T >= 256 && (w.N % 128) == 0 && (w.K % 256) == 0) {
             const int ctas_256 = (w.N / 128) * div_up(T, 256);
@@ -1257,12 +1407,22 @@ void launch_prefill_mode(const __nv_bfloat16* x, const Nvfp4Matrix& w, std::int3
         return;
     }
     if (hw_fp4 && !use_w4a4 && T >= 17 && scratch->a_lo != nullptr && scratch->s_lo != nullptr) {
-        quantize_act_nvfp4_kernel<true><<<dim3(unsigned(T)), 256, q_smem, stream>>>(
-            x, T, w.K, scratch->a_hi, scratch->a_lo, scratch->s_hi, scratch->s_lo, scratch->scale2);
+        if (w.K == 6656) {
+            quantize_act_416_kernel<true><<<dim3(unsigned(T)), 416, 0, stream>>>(
+                x, T, scratch->a_hi, scratch->a_lo, scratch->s_hi, scratch->s_lo, scratch->scale2);
+        } else {
+            quantize_act_nvfp4_kernel<true><<<dim3(unsigned(T)), 256, q_smem, stream>>>(
+                x, T, w.K, scratch->a_hi, scratch->a_lo, scratch->s_hi, scratch->s_lo,
+                scratch->scale2);
+        }
         CUDA_CHECK(cudaGetLastError());
-        nvfp4_mma_gemm_blackwell_kernel<true, Mode><<<grid, 256, 0, stream>>>(
-            scratch->a_hi, scratch->a_lo, scratch->s_hi, scratch->s_lo, scratch->scale2, w.codes,
-            w.scales, w.scale2, T, w.N, w.K, out);
+        if (T >= 256 && (w.N % 128) == 0 && (w.K % 256) == 0) {
+            launch_tma_w4a4<128, 128, 3, Mode, true>(*scratch, w, T, out, stream);
+        } else {
+            nvfp4_mma_gemm_blackwell_kernel<true, Mode><<<grid, 256, 0, stream>>>(
+                scratch->a_hi, scratch->a_lo, scratch->s_hi, scratch->s_lo, scratch->scale2,
+                w.codes, w.scales, w.scale2, T, w.N, w.K, out);
+        }
         CUDA_CHECK(cudaGetLastError());
         return;
     }
@@ -1303,13 +1463,25 @@ void nvfp4_quantize_act_small_t(const __nv_bfloat16* x, std::int32_t T, std::int
     if (T <= 0) return;
     const std::size_t q_smem = (K <= 20480) ? static_cast<std::size_t>(K) * 2 : 0;
     if (two_term) {
-        CUDA_CHECK(pdl_launch(quantize_act_nvfp4_kernel<true>, dim3(unsigned(T)), dim3(256), q_smem,
-                              stream, x, T, K, scratch.a_hi, scratch.a_lo, scratch.s_hi,
-                              scratch.s_lo, scratch.scale2));
+        if (K == 6656) {
+            CUDA_CHECK(pdl_launch(quantize_act_416_kernel<true>, dim3(unsigned(T)), dim3(416), 0,
+                                  stream, x, T, scratch.a_hi, scratch.a_lo, scratch.s_hi,
+                                  scratch.s_lo, scratch.scale2));
+        } else {
+            CUDA_CHECK(pdl_launch(quantize_act_nvfp4_kernel<true>, dim3(unsigned(T)), dim3(256),
+                                  q_smem, stream, x, T, K, scratch.a_hi, scratch.a_lo, scratch.s_hi,
+                                  scratch.s_lo, scratch.scale2));
+        }
     } else {
-        CUDA_CHECK(pdl_launch(quantize_act_nvfp4_kernel<false>, dim3(unsigned(T)), dim3(256), q_smem,
-                              stream, x, T, K, scratch.a_hi, nullptr, scratch.s_hi, nullptr,
-                              scratch.scale2));
+        if (K == 6656) {
+            CUDA_CHECK(pdl_launch(quantize_act_416_kernel<false>, dim3(unsigned(T)), dim3(416), 0,
+                                  stream, x, T, scratch.a_hi, nullptr, scratch.s_hi, nullptr,
+                                  scratch.scale2));
+        } else {
+            CUDA_CHECK(pdl_launch(quantize_act_nvfp4_kernel<false>, dim3(unsigned(T)), dim3(256),
+                                  q_smem, stream, x, T, K, scratch.a_hi, nullptr, scratch.s_hi,
+                                  nullptr, scratch.scale2));
+        }
     }
 }
 

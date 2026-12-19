@@ -59,13 +59,12 @@ SpeculationController::SpeculationController(SpeculativeBackend backend, int max
 }
 
 double SpeculationController::prior_mult(int T) noexcept {
-    // Hardware-matched 2-regime NVFP4 MMA latency shape:
-    //   - T in [1..8]  (1 MMA batch): flat (~1.00 .. 1.07)
-    //   - T in [9..16] (2 MMA batches): step jump at T=9 (~1.16), then flat to T=16 (~1.188)
-    // Prevents the controller from wasting budget on T=9..12 when T=16 has virtually identical cost.
+    // Measured RTX 5090 (sm_120a) target step latency shape (ctx=512, DFlash=1.84 ms):
+    //   - T in [1..8]  (1 MMA batch): flat (~1.00 .. 1.04)
+    //   - T in [9..16] (2 MMA batches): mild +7% step at T=9 (~1.07 .. 1.15 at T=16)
     const int tc = std::clamp(T, 1, kMaxWidth);
-    if (tc <= 8) return 1.0 + 0.010 * double(tc - 1);
-    return 1.16 + 0.004 * double(tc - 9);
+    if (tc <= 8) return 1.0 + 0.006 * double(tc - 1);
+    return 1.07 + 0.011 * double(tc - 9);
 }
 
 int SpeculationController::window_index(int window) noexcept {
