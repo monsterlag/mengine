@@ -425,11 +425,11 @@ void profile_target_step(ModelRuntime& rt, std::int32_t T, int iters) {
             });
             us["07_mlp_gate_up_swiglu_x52"] += timer.measure_us(s, [&] {
                 kernels::nvfp4_gate_up_swiglu(ws.norm_out, lw.gate_up, T, ws.mlp_mid,
-                                              opts.use_w4a4_mlp, prof_sc, s);
+                                              opts.use_w4a4_mlp && (T > 16), prof_sc, s);
             });
             us["08_mlp_down_proj_x52"] += timer.measure_us(s, [&] {
                 kernels::nvfp4_linear_bf16(ws.mlp_mid, lw.down_proj, T, ws.sub_out,
-                                           opts.use_w4a4_mlp, prof_sc, s);
+                                           opts.use_w4a4_mlp && (T > 16), prof_sc, s);
             });
             const bool is_tap = (l % 12 == 0) && (l <= 48);
             const float* next_w = (l + 1 < dims::kLayers)

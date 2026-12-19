@@ -5,4 +5,4 @@ add_library(mengine_kernels_nvfp4 STATIC
 )
 mengine_cuda_target(mengine_kernels_nvfp4)
 mengine_internal_includes(mengine_kernels_nvfp4)
-target_link_libraries(mengine_kernels_nvfp4 PUBLIC mengine_core)
+target_link_libraries(mengine_kernels_nvfp4 PUBLIC mengine_core CUDA::cuda_driver)

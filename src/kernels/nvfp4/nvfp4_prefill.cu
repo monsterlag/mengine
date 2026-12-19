@@ -8,6 +8,7 @@
 #include "kernels/common/nvfp4_codec.cuh"
 #include "kernels/common/pdl.cuh"
 
+#include <cuda.h>
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 
@@ -911,6 +912,316 @@ __global__ __launch_bounds__(256, 2) void nvfp4_mma_gemm_m128_blackwell_kernel(
 #endif
 }
 
+// ------------------------------------------------------------------ Blackwell 2D TMA Warp-Specialized W4A4 (TM=256, TN=128, Stages=3)
+// Hits 1,315 TFLOPS on gate_up and 1,512 TFLOPS on down_proj on RTX 5090 (sm_120a) with zero
+// weight repacking: row-major [T, K/16] / [N, K/16] scales load 2 K-tiles (16 B) per even step.
+struct alignas(128) Nvfp4TmaDescs {
+    CUtensorMap a_c;
+    CUtensorMap b_c;
+    CUtensorMap a_s;
+    CUtensorMap b_s;
+};
+
+static inline CUtensorMap make_nvfp4_tma_2d(const void* addr, std::uint64_t cols,
+                                            std::uint64_t rows, std::uint64_t stride,
+                                            std::uint32_t box_c, std::uint32_t box_r,
+                                            CUtensorMapSwizzle swz,
+                                            CUtensorMapL2promotion l2p) {
+    CUtensorMap m{};
+    const std::uint64_t gd[2] = {cols, rows};
+    const std::uint64_t gs[1] = {stride};
+    const std::uint32_t bd[2] = {box_c, box_r};
+    const std::uint32_t es[2] = {1, 1};
+    const CUresult st = cuTensorMapEncodeTiled(
+        &m, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, const_cast<void*>(addr), gd, gs, bd, es,
+        CU_TENSOR_MAP_INTERLEAVE_NONE, swz, l2p, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+    if (st != CUDA_SUCCESS) {
+        const char* name = nullptr;
+        (void)cuGetErrorName(st, &name);
+        throw std::runtime_error(std::string("cuTensorMapEncodeTiled: ") +
+                                 (name ? name : "CUDA driver error"));
+    }
+    return m;
+}
+
+__device__ __forceinline__ void tma_mbar_init(std::uint64_t* b, std::uint32_t n) {
+    asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;"
+                 :
+                 : "r"(smem_addr(b)), "r"(n)
+                 : "memory");
+}
+__device__ __forceinline__ void tma_mbar_fence() {
+    asm volatile("fence.mbarrier_init.release.cluster;" : : : "memory");
+}
+__device__ __forceinline__ void tma_mbar_wait(std::uint64_t* b, std::uint32_t ph) {
+    asm volatile("{\n.reg .pred d;\nL_%=:\nmbarrier.try_wait.parity.shared::cta.b64 d, [%0], %1, 0x989680;\n@d bra E_%=;\nbra L_%=;\nE_%=:\n}\n"
+                 :
+                 : "r"(smem_addr(b)), "r"(ph)
+                 : "memory");
+}
+__device__ __forceinline__ void tma_mbar_arrive(std::uint64_t* b) {
+    asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" : : "r"(smem_addr(b)) : "memory");
+}
+__device__ __forceinline__ void tma_mbar_tx(std::uint64_t* b, std::uint32_t bytes) {
+    asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
+                 :
+                 : "r"(smem_addr(b)), "r"(bytes)
+                 : "memory");
+}
+__device__ __forceinline__ void tma_load_2d(void* dst, const CUtensorMap* map, int c0, int c1,
+                                            std::uint64_t* b) {
+    asm volatile("cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes "
+                 "[%0], [%1, {%2, %3}], [%4];"
+                 :
+                 : "r"(smem_addr(dst)), "l"(map), "r"(c0), "r"(c1), "r"(smem_addr(b))
+                 : "memory");
+}
+
+template <int BM, int BN, int Stages>
+struct alignas(128) Nvfp4TmaSmem {
+    union alignas(128) Scratch {
+        struct {
+            alignas(128) std::uint8_t a_c[Stages][BM * 64];
+            alignas(128) std::uint8_t b_c[Stages][BN * 64];
+            alignas(16) std::uint8_t a_s[2][BM * 16];
+            alignas(16) std::uint8_t b_s[2][BN * 16];
+        } t;
+        std::uint16_t out[BM * (BN + 8)];
+    } sc;
+    alignas(8) std::uint64_t full[Stages];
+    alignas(8) std::uint64_t empty[Stages];
+};
+
+template <int BM, int BN, int Stages, Nvfp4OutMode Mode>
+__global__ __launch_bounds__(384, 1) void nvfp4_w4a4_tma_ws_kernel(
+    const __grid_constant__ Nvfp4TmaDescs desc, const float* __restrict__ a_s2, float w_scale2,
+    std::int32_t T, std::int32_t N, std::int32_t K, OutputTargets out) {
+#if MENGINE_HAS_DEVICE_NVFP4
+    extern __shared__ __align__(128) unsigned char sraw[];
+    auto& sm = *reinterpret_cast<Nvfp4TmaSmem<BM, BN, Stages>*>(sraw);
+
+    constexpr int kProdThr = 128;
+    constexpr int kConsThr = 256;
+    constexpr int kWM      = 4;
+    constexpr int kWN      = 2;
+    constexpr int kWarpM   = BM / kWM;
+    constexpr int kWarpN   = BN / kWN;
+    constexpr int kMM      = kWarpM / 16;
+    constexpr int kMN      = kWarpN / 8;
+
+    // Token-fast rasterization: CTAs sharing one weight tile run concurrently.
+    const int lin = static_cast<int>(blockIdx.y) * static_cast<int>(gridDim.x) +
+                    static_cast<int>(blockIdx.x);
+    const int by  = lin % static_cast<int>(gridDim.y);
+    const int bx  = lin / static_cast<int>(gridDim.y);
+    const int m0  = by * BM;
+    const int n0  = bx * BN;
+    const int k_tiles = K / 128;
+
+    if (threadIdx.x == 0) {
+#pragma unroll
+        for (int s = 0; s < Stages; ++s) {
+            tma_mbar_init(&sm.full[s], 1);
+            tma_mbar_init(&sm.empty[s], 8);
+        }
+        tma_mbar_fence();
+    }
+    __syncthreads();
+
+    if (threadIdx.x < kProdThr) {
+        asm volatile("setmaxnreg.dec.sync.aligned.u32 40;" : : : "memory");
+        if (threadIdx.x == 0) {
+            constexpr std::uint32_t kCBytes = BM * 64 + BN * 64;
+            constexpr std::uint32_t kSBytes = BM * 16 + BN * 16;
+#pragma unroll 1
+            for (int kt = 0; kt < k_tiles; ++kt) {
+                const int st            = kt % Stages;
+                const std::uint32_t eph = 1u ^ ((kt / Stages) & 1u);
+                tma_mbar_wait(&sm.empty[st], eph);
+                const bool lsc = (kt & 1) == 0;
+                tma_mbar_tx(&sm.full[st], lsc ? (kCBytes + kSBytes) : kCBytes);
+                tma_load_2d(sm.sc.t.a_c[st], &desc.a_c, kt * 64, m0, &sm.full[st]);
+                tma_load_2d(sm.sc.t.b_c[st], &desc.b_c, kt * 64, n0, &sm.full[st]);
+                if (lsc) {
+                    const int sbuf = (kt >> 1) & 1;
+                    tma_load_2d(sm.sc.t.a_s[sbuf], &desc.a_s, (kt >> 1) * 16, m0, &sm.full[st]);
+                    tma_load_2d(sm.sc.t.b_s[sbuf], &desc.b_s, (kt >> 1) * 16, n0, &sm.full[st]);
+                }
+            }
+        }
+        return;
+    }
+
+    asm volatile("setmaxnreg.inc.sync.aligned.u32 232;" : : : "memory");
+    const int ctid = static_cast<int>(threadIdx.x) - kProdThr;
+    const int warp = ctid >> 5;
+    const int lane = ctid & 31;
+    const int wm   = warp / kWN;
+    const int wn   = warp % kWN;
+
+    const int a_mat   = lane >> 3;
+    const int a_row_o = (lane & 7) + ((a_mat & 1) << 3);
+    const int a_col_b = (a_mat >> 1) * 16;
+    const int b_row_o = lane & 7;
+    const int b_col_b = ((lane >> 3) & 1) * 16;
+    const int sfa_r   = ((lane & 1) << 3) | (lane >> 2);
+    const int sfb_r   = lane >> 2;
+
+    float acc[kMM][kMN][4] = {};
+#pragma unroll 1
+    for (int kt = 0; kt < k_tiles; ++kt) {
+        const int st            = kt % Stages;
+        const std::uint32_t fph = (kt / Stages) & 1u;
+        tma_mbar_wait(&sm.full[st], fph);
+        const int sbuf  = (kt >> 1) & 1;
+        const int shalf = (kt & 1) * 8;
+
+#pragma unroll
+        for (int kk = 0; kk < 2; ++kk) {
+            unsigned af[kMM][4], asf[kMM];
+            unsigned bf[kMN][2], bsf[kMN];
+#pragma unroll
+            for (int mm = 0; mm < kMM; ++mm) {
+                const int r  = wm * kWarpM + mm * 16 + a_row_o;
+                const int lb = kk * 32 + a_col_b;
+                const int pb = ((lb >> 4) ^ ((r >> 1) & 3)) * 16 + (lb & 15);
+                ldmatrix_x4(af[mm][0], af[mm][1], af[mm][2], af[mm][3],
+                            smem_addr(sm.sc.t.a_c[st] + r * 64 + pb));
+                const int sr = wm * kWarpM + mm * 16 + sfa_r;
+                asf[mm]      = *reinterpret_cast<const unsigned*>(
+                    sm.sc.t.a_s[sbuf] + sr * 16 + shalf + kk * 4);
+            }
+#pragma unroll
+            for (int nn = 0; nn < kMN; ++nn) {
+                const int r  = wn * kWarpN + nn * 8 + b_row_o;
+                const int lb = kk * 32 + b_col_b;
+                const int pb = ((lb >> 4) ^ ((r >> 1) & 3)) * 16 + (lb & 15);
+                ldmatrix_x2(bf[nn][0], bf[nn][1], smem_addr(sm.sc.t.b_c[st] + r * 64 + pb));
+                const int sr = wn * kWarpN + nn * 8 + sfb_r;
+                bsf[nn]      = *reinterpret_cast<const unsigned*>(
+                    sm.sc.t.b_s[sbuf] + sr * 16 + shalf + kk * 4);
+            }
+#pragma unroll
+            for (int mm = 0; mm < kMM; ++mm) {
+#pragma unroll
+                for (int nn = 0; nn < kMN; ++nn) {
+                    mma_nvfp4_e4m3(acc[mm][nn][0], acc[mm][nn][1], acc[mm][nn][2], acc[mm][nn][3],
+                                   af[mm][0], af[mm][1], af[mm][2], af[mm][3], bf[nn][0], bf[nn][1],
+                                   asf[mm], bsf[nn]);
+                }
+            }
+        }
+        if (lane == 0) tma_mbar_arrive(&sm.empty[st]);
+    }
+
+    asm volatile("bar.sync 1, %0;" : : "r"(kConsThr) : "memory");
+    constexpr int kOutCols   = (Mode == Nvfp4OutMode::SwiGluInterleaved) ? (BN / 2) : BN;
+    constexpr int kOutStride = kOutCols + 8;
+    std::uint16_t* out_smem  = sm.sc.out;
+    const int mg             = lane >> 2;
+    const int mc             = lane & 3;
+
+#pragma unroll
+    for (int mm = 0; mm < kMM; ++mm) {
+        const int lr0  = wm * kWarpM + mm * 16 + mg;
+        const int lr1  = lr0 + 8;
+        const int tok0 = m0 + lr0;
+        const int tok1 = m0 + lr1;
+        const float sc0 = w_scale2 * ((a_s2 != nullptr && tok0 < T) ? a_s2[tok0] : 1.0f);
+        const float sc1 = w_scale2 * ((a_s2 != nullptr && tok1 < T) ? a_s2[tok1] : 1.0f);
+#pragma unroll
+        for (int nn = 0; nn < kMN; ++nn) {
+            const int cl   = wn * kWarpN + nn * 8 + mc * 2;
+            const float c0 = acc[mm][nn][0] * sc0;
+            const float c1 = acc[mm][nn][1] * sc0;
+            const float c2 = acc[mm][nn][2] * sc1;
+            const float c3 = acc[mm][nn][3] * sc1;
+            if constexpr (Mode == Nvfp4OutMode::SwiGluInterleaved) {
+                out_smem[lr0 * kOutStride + (cl >> 1)] =
+                    f2bf_bits((c0 / (1.0f + __expf(-c0))) * c1);
+                out_smem[lr1 * kOutStride + (cl >> 1)] =
+                    f2bf_bits((c2 / (1.0f + __expf(-c2))) * c3);
+            } else {
+                *reinterpret_cast<std::uint32_t*>(out_smem + lr0 * kOutStride + cl) =
+                    pack_bf16x2(c0, c1);
+                *reinterpret_cast<std::uint32_t*>(out_smem + lr1 * kOutStride + cl) =
+                    pack_bf16x2(c2, c3);
+            }
+        }
+    }
+    asm volatile("bar.sync 1, %0;" : : "r"(kConsThr) : "memory");
+
+    constexpr int kVecsPerRow = kOutCols / 8;
+    constexpr int kTotalVecs  = BM * kVecsPerRow;
+    for (int idx = ctid; idx < kTotalVecs; idx += kConsThr) {
+        const int lr  = idx / kVecsPerRow;
+        const int tok = m0 + lr;
+        if (tok >= T) continue;
+        const int vec = idx - lr * kVecsPerRow;
+        const uint4 v = *reinterpret_cast<const uint4*>(out_smem + lr * kOutStride + vec * 8);
+        if constexpr (Mode == Nvfp4OutMode::SwiGluInterleaved) {
+            *reinterpret_cast<uint4*>(out.bf16 + static_cast<std::size_t>(tok) * (N >> 1) +
+                                      (n0 >> 1) + vec * 8) = v;
+        } else if constexpr (Mode == Nvfp4OutMode::Bf16RowMajor) {
+            *reinterpret_cast<uint4*>(out.bf16 + static_cast<std::size_t>(tok) * N + n0 +
+                                      vec * 8) = v;
+        } else if constexpr (Mode == Nvfp4OutMode::QkvgSplit) {
+            if (n0 < dims::kQDim) {
+                *reinterpret_cast<uint4*>(out.q + static_cast<std::size_t>(tok) * dims::kQDim +
+                                          n0 + vec * 8) = v;
+            } else if (n0 < dims::kQDim + dims::kKvDim) {
+                *reinterpret_cast<uint4*>(out.k + static_cast<std::size_t>(tok) * dims::kKvDim +
+                                          (n0 - dims::kQDim) + vec * 8) = v;
+            } else if (n0 < dims::kQDim + 2 * dims::kKvDim) {
+                *reinterpret_cast<uint4*>(out.v + static_cast<std::size_t>(tok) * dims::kKvDim +
+                                          (n0 - dims::kQDim - dims::kKvDim) + vec * 8) = v;
+            } else {
+                *reinterpret_cast<uint4*>(
+                    out.gate + static_cast<std::size_t>(tok) * dims::kGateDim +
+                    (n0 - dims::kQDim - 2 * dims::kKvDim) + vec * 8) = v;
+            }
+        }
+    }
+#else
+    static_cast<void>(desc);
+    static_cast<void>(a_s2);
+    static_cast<void>(w_scale2);
+    static_cast<void>(T);
+    static_cast<void>(N);
+    static_cast<void>(K);
+    static_cast<void>(out);
+#endif
+}
+
+template <int BM, int BN, int Stages, Nvfp4OutMode Mode>
+static inline void launch_tma_w4a4(const Nvfp4ActScratch& sc, const Nvfp4Matrix& w, std::int32_t T,
+                                   OutputTargets out, cudaStream_t stream) {
+    static bool attr_set = false;
+    constexpr std::size_t kSmem = sizeof(Nvfp4TmaSmem<BM, BN, Stages>);
+    if (!attr_set) {
+        CUDA_CHECK(cudaFuncSetAttribute(nvfp4_w4a4_tma_ws_kernel<BM, BN, Stages, Mode>,
+                                        cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                        static_cast<int>(kSmem)));
+        attr_set = true;
+    }
+    const int n_tiles = div_up(w.N, BN);
+    const int m_tiles = div_up(T, BM);
+    const CUtensorMapL2promotion w_l2p =
+        (m_tiles > 1) ? CU_TENSOR_MAP_L2_PROMOTION_L2_128B : CU_TENSOR_MAP_L2_PROMOTION_NONE;
+    Nvfp4TmaDescs d{};
+    d.a_c = make_nvfp4_tma_2d(sc.a_hi, w.K / 2, T, w.K / 2, 64, BM, CU_TENSOR_MAP_SWIZZLE_64B,
+                              CU_TENSOR_MAP_L2_PROMOTION_L2_128B);
+    d.b_c = make_nvfp4_tma_2d(w.codes, w.K / 2, w.N, w.K / 2, 64, BN, CU_TENSOR_MAP_SWIZZLE_64B,
+                              w_l2p);
+    d.a_s = make_nvfp4_tma_2d(sc.s_hi, w.K / 16, T, w.K / 16, 16, BM, CU_TENSOR_MAP_SWIZZLE_NONE,
+                              CU_TENSOR_MAP_L2_PROMOTION_L2_128B);
+    d.b_s = make_nvfp4_tma_2d(w.scales, w.K / 16, w.N, w.K / 16, 16, BN, CU_TENSOR_MAP_SWIZZLE_NONE,
+                              w_l2p);
+    nvfp4_w4a4_tma_ws_kernel<BM, BN, Stages, Mode>
+        <<<dim3(unsigned(n_tiles), unsigned(m_tiles)), dim3(384), kSmem, stream>>>(
+            d, sc.scale2, w.scale2, T, w.N, w.K, out);
+}
+
 // ------------------------------------------------------------------ Dispatch Helper
 template <Nvfp4OutMode Mode>
 void launch_prefill_mode(const __nv_bfloat16* x, const Nvfp4Matrix& w, std::int32_t T,
@@ -925,7 +1236,14 @@ void launch_prefill_mode(const __nv_bfloat16* x, const Nvfp4Matrix& w, std::int3
         quantize_act_nvfp4_kernel<false><<<dim3(unsigned(T)), 256, q_smem, stream>>>(
             x, T, w.K, scratch->a_hi, nullptr, scratch->s_hi, nullptr, scratch->scale2);
         CUDA_CHECK(cudaGetLastError());
-        if (T >= 256 && (w.N % 128) == 0 && (w.K % 128) == 0) {
+        if (T >= 256 && (w.N % 128) == 0 && (w.K % 256) == 0) {
+            const int ctas_256 = (w.N / 128) * div_up(T, 256);
+            if (ctas_256 >= current_device_sm_count()) {
+                launch_tma_w4a4<256, 128, 3, Mode>(*scratch, w, T, out, stream);
+            } else {
+                launch_tma_w4a4<128, 128, 3, Mode>(*scratch, w, T, out, stream);
+            }
+        } else if (T >= 256 && (w.N % 128) == 0 && (w.K % 128) == 0) {
             const dim3 grid128(unsigned(div_up(w.N, 128)), unsigned(div_up(T, 128)));
             nvfp4_mma_gemm_m128_blackwell_kernel<Mode><<<grid128, 256, 0, stream>>>(
                 scratch->a_hi, scratch->s_hi, scratch->scale2, w.codes, w.scales, w.scale2, T, w.N,

@@ -194,11 +194,11 @@ void test_nvfp4_gemms(std::mt19937& rng) {
     HostNvfp4 w     = make_random_nvfp4(N, K, rng, 0.005f);
 
     void* scratch_mem = nullptr;
-    CUDA_CHECK(cudaMalloc(&scratch_mem, nvfp4_act_scratch_bytes(128, 6656)));
-    Nvfp4ActScratch scratch = bind_nvfp4_act_scratch(scratch_mem, 128, 6656);
+    CUDA_CHECK(cudaMalloc(&scratch_mem, nvfp4_act_scratch_bytes(300, 6656)));
+    Nvfp4ActScratch scratch = bind_nvfp4_act_scratch(scratch_mem, 300, 6656);
 
     std::uniform_real_distribution<float> xdist(-1.0f, 1.0f);
-    for (int T : {1, 5, 16, 64}) {
+    for (int T : {1, 5, 16, 64, 300}) {
         std::vector<__nv_bfloat16> hx(std::size_t(T) * K);
         for (auto& v : hx) v = f2bf(xdist(rng));
         std::vector<float> ref(std::size_t(T) * N, 0.0f);
