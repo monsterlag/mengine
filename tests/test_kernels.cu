@@ -523,10 +523,43 @@ void test_attention(std::mt19937& rng) {
     swa_kv_ring_commit(dk, dv, swa, Tpre, 0, nullptr);
     CUDA_CHECK(cudaDeviceSynchronize());
 
-    // Download post-RoPE Q/K and check prefill attention for token t=Tpre-1, head h=5
+    // Download post-RoPE Q/K and check BOTH QK-norm/RoPE against CPU reference AND attention!
     auto q_post = download(dq, hq.size());
     auto k_post = download(dk, hk.size());
     auto out_pre = download(dout, hq.size());
+    {
+        std::vector<float> qref(D), qgot(D), kref(D), kgot(D);
+        for (int t : {0, 5, Tpre - 1}) {
+            // Check Q head 3 and K head 1 against exact FP64 RMSNorm + NeoX RoPE (theta=500000).
+            double qss = 0.0, kss = 0.0;
+            for (int d = 0; d < D; ++d) {
+                const double qx = double(bf2f(hq[(t * Q + 3) * D + d]));
+                const double kx = double(bf2f(hk[(t * KV + 1) * D + d]));
+                qss += qx * qx;
+                kss += kx * kx;
+            }
+            const double qrstd = 1.0 / std::sqrt(qss / double(D) + double(dims::kRmsEps));
+            const double krstd = 1.0 / std::sqrt(kss / double(D) + double(dims::kRmsEps));
+            for (int p = 0; p < D / 2; ++p) {
+                const double ang = double(t) * std::pow(500000.0, -2.0 * double(p) / double(D));
+                const double cs = std::cos(ang), sn = std::sin(ang);
+                const double q0 = double(bf2f(hq[(t * Q + 3) * D + p])) * qrstd;
+                const double q1 = double(bf2f(hq[(t * Q + 3) * D + p + D / 2])) * qrstd;
+                qref[p]         = float(q0 * cs - q1 * sn);
+                qref[p + D / 2] = float(q1 * cs + q0 * sn);
+                qgot[p]         = bf2f(q_post[(t * Q + 3) * D + p]);
+                qgot[p + D / 2] = bf2f(q_post[(t * Q + 3) * D + p + D / 2]);
+                const double k0 = double(bf2f(hk[(t * KV + 1) * D + p])) * krstd;
+                const double k1 = double(bf2f(hk[(t * KV + 1) * D + p + D / 2])) * krstd;
+                kref[p]         = float(k0 * cs - k1 * sn);
+                kref[p + D / 2] = float(k1 * cs + k0 * sn);
+                kgot[p]         = bf2f(k_post[(t * KV + 1) * D + p]);
+                kgot[p + D / 2] = bf2f(k_post[(t * KV + 1) * D + p + D / 2]);
+            }
+            check_cond(max_rel_err(qref, qgot) < 0.01f, "qk_norm_rope_local Q CPU ref");
+            check_cond(max_rel_err(kref, kgot) < 0.01f, "qk_norm_rope_local K CPU ref");
+        }
+    }
     {
         const int t = Tpre - 1;
         const int h = 5;

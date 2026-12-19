@@ -69,7 +69,7 @@ __global__ __launch_bounds__(32) void qk_norm_rope_local_kernel(
     const float2 f_lo         = __bfloat1622float2(x_lo);
     const float2 f_hi         = __bfloat1622float2(x_hi);
     const float ss =
-        warp_reduce_sum(f_lo.x * f_lo.x + f_lo.y * f_lo.y + f_hi.x * f_hi.x + f_hi.y * f_hi.y);
+        warp_sum(f_lo.x * f_lo.x + f_lo.y * f_lo.y + f_hi.x * f_hi.x + f_hi.y * f_hi.y);
     const float rstd = rsqrtf(ss * (1.0f / float(dims::kHeadDim)) + dims::kRmsEps);
 
     const float2 sc0 = rope500k_sincos(pos, 2 * lane);
