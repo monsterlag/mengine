@@ -38,6 +38,12 @@ __device__ __forceinline__ int swz256b(int row, int seg16) {
     return row * 256 + ((seg16 ^ (row & 7)) << 4);
 }
 
+__device__ __forceinline__ void cp_async8(void* dst, const void* src, int src_bytes = 8) {
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;\n"
+                 :
+                 : "r"(smem_addr(dst)), "l"(src), "r"(src_bytes));
+}
+
 __device__ __forceinline__ std::uint32_t pack_bf16x2_rn(float a, float b) {
     const __nv_bfloat162 v = __floats2bfloat162_rn(a, b);
     return *reinterpret_cast<const std::uint32_t*>(&v);
@@ -106,9 +112,15 @@ __global__ __launch_bounds__(128, 3) void attn_prefill_gqa16_kernel(
     constexpr int kBN        = 32;
     constexpr int kStages    = (Mode == KvSourceMode::GlobalNvfp4) ? 1 : 2;
     constexpr int kTileBytes = kBN * kD * sizeof(__nv_bfloat16); // 8 KB
-    __shared__ __align__(128) unsigned char smem[kStages * 2 * kTileBytes]; // 16 KB or 32 KB
+    constexpr int kFp4RawBytes =
+        (Mode == KvSourceMode::GlobalNvfp4) ? (2 * 2 * kBN * (kKvNvfp4CodeBytes + kKvNvfp4Groups)) : 0; // 9216 B
+    __shared__ __align__(128) unsigned char smem[kStages * 2 * kTileBytes + kFp4RawBytes];
     unsigned char* sK_base = smem;
     unsigned char* sV_base = smem + kStages * kTileBytes;
+    unsigned char* sRaw_k  = sV_base + kStages * kTileBytes; // [2][32][64]
+    unsigned char* sRaw_v  = sRaw_k + 2 * kBN * kKvNvfp4CodeBytes;
+    unsigned char* sRaw_ks = sRaw_v + 2 * kBN * kKvNvfp4CodeBytes;
+    unsigned char* sRaw_vs = sRaw_ks + 2 * kBN * kKvNvfp4Groups;
 
     const int tok_block = static_cast<int>(blockIdx.x) * 4;
     const int kv_head   = static_cast<int>(blockIdx.y);
@@ -202,8 +214,40 @@ __global__ __launch_bounds__(128, 3) void attn_prefill_gqa16_kernel(
         cp_commit();
     };
 
+    auto stage_prefill_fp4 = [&](int st, int kb) {
+        const int r_row = tid >> 2; // 0..31
+        const int r_col = tid & 3;  // 0..3 (16 B each = 64 B!)
+        const int kp    = kb + r_row;
+        unsigned char* dk = sRaw_k + (st * kBN + r_row) * kKvNvfp4CodeBytes + r_col * 16;
+        unsigned char* dv = sRaw_v + (st * kBN + r_row) * kKvNvfp4CodeBytes + r_col * 16;
+        if (kp < cta_q_max) {
+            const std::int64_t coff = global_kv_offset<kKvNvfp4CodeBytes>(kp, kv_head, r_col * 16);
+            l2::cp_async16<l2::Evict::normal>(dk, gkv.k_codes + coff, pol_norm);
+            l2::cp_async16<l2::Evict::normal>(dv, gkv.v_codes + coff, pol_norm);
+        } else {
+            *reinterpret_cast<uint4*>(dk) = make_uint4(0u, 0u, 0u, 0u);
+            *reinterpret_cast<uint4*>(dv) = make_uint4(0u, 0u, 0u, 0u);
+        }
+        if (tid < kBN) {
+            const int skp = kb + tid;
+            unsigned char* dks = sRaw_ks + (st * kBN + tid) * kKvNvfp4Groups;
+            unsigned char* dvs = sRaw_vs + (st * kBN + tid) * kKvNvfp4Groups;
+            if (skp < cta_q_max) {
+                const std::int64_t soff = global_kv_offset<kKvNvfp4Groups>(skp, kv_head, 0);
+                cp_async8(dks, gkv.k_scales + soff, 8);
+                cp_async8(dvs, gkv.v_scales + soff, 8);
+            } else {
+                *reinterpret_cast<uint2*>(dks) = make_uint2(0u, 0u);
+                *reinterpret_cast<uint2*>(dvs) = make_uint2(0u, 0u);
+            }
+        }
+        cp_commit();
+    };
+
     if constexpr (kStages == 2) {
         if (cta_q_min < cta_q_max) { stage_prefill_bf16(0, cta_q_min); }
+    } else if constexpr (Mode == KvSourceMode::GlobalNvfp4) {
+        if (cta_q_min < cta_q_max) { stage_prefill_fp4(0, cta_q_min); }
     }
 
     for (int kb = cta_q_min, it = 0; kb < cta_q_max; kb += kBN, ++it) {
@@ -217,33 +261,33 @@ __global__ __launch_bounds__(128, 3) void attn_prefill_gqa16_kernel(
                 cp_wait<0>();
             }
         } else {
+            const int raw_st = it & 1;
+            if (kb + kBN < cta_q_max) {
+                stage_prefill_fp4(raw_st ^ 1, kb + kBN);
+                cp_wait<1>();
+            } else {
+                cp_wait<0>();
+            }
+            __syncthreads();
             unsigned char* sK = sK_base;
             unsigned char* sV = sV_base;
+            const unsigned char* rk = sRaw_k + raw_st * kBN * kKvNvfp4CodeBytes;
+            const unsigned char* rv = sRaw_v + raw_st * kBN * kKvNvfp4CodeBytes;
+            const unsigned char* rks = sRaw_ks + raw_st * kBN * kKvNvfp4Groups;
+            const unsigned char* rvs = sRaw_vs + raw_st * kBN * kKvNvfp4Groups;
 #pragma unroll
             for (int pass = 0; pass < 4; ++pass) {
-                const int j  = pass * 8 + load_row_off;
-                const int kp = kb + j;
-                uint4 kv_val = make_uint4(0u, 0u, 0u, 0u);
-                uint4 vv_val = make_uint4(0u, 0u, 0u, 0u);
-                if (kp < cta_q_max) {
-                    // 8 elements = 4 bytes of E2M1 codes, sharing 1 E4M3 scale (block 16).
-                    const std::int64_t coff =
-                        global_kv_offset<kKvNvfp4CodeBytes>(kp, kv_head, load_seg16 * 4);
-                    const std::int64_t soff =
-                        global_kv_offset<kKvNvfp4Groups>(kp, kv_head, load_seg16 >> 1);
-                    const std::uint32_t kc = *reinterpret_cast<const std::uint32_t*>(gkv.k_codes + coff);
-                    const std::uint32_t vc = *reinterpret_cast<const std::uint32_t*>(gkv.v_codes + coff);
-                    const std::uint8_t ks  = gkv.k_scales[soff];
-                    const std::uint8_t vs  = gkv.v_scales[soff];
-                    const uint2 k0 = kv_nvfp4_dequant_4_bf16(static_cast<std::uint16_t>(kc & 0xffffu), ks);
-                    const uint2 k1 = kv_nvfp4_dequant_4_bf16(static_cast<std::uint16_t>(kc >> 16), ks);
-                    const uint2 v0 = kv_nvfp4_dequant_4_bf16(static_cast<std::uint16_t>(vc & 0xffffu), vs);
-                    const uint2 v1 = kv_nvfp4_dequant_4_bf16(static_cast<std::uint16_t>(vc >> 16), vs);
-                    kv_val         = make_uint4(k0.x, k0.y, k1.x, k1.y);
-                    vv_val         = make_uint4(v0.x, v0.y, v1.x, v1.y);
-                }
-                *reinterpret_cast<uint4*>(sK + swz256b(j, load_seg16)) = kv_val;
-                *reinterpret_cast<uint4*>(sV + swz256b(j, load_seg16)) = vv_val;
+                const int j            = pass * 8 + load_row_off;
+                const std::uint32_t kc = *reinterpret_cast<const std::uint32_t*>(rk + j * kKvNvfp4CodeBytes + load_seg16 * 4);
+                const std::uint32_t vc = *reinterpret_cast<const std::uint32_t*>(rv + j * kKvNvfp4CodeBytes + load_seg16 * 4);
+                const std::uint8_t ks  = rks[j * kKvNvfp4Groups + (load_seg16 >> 1)];
+                const std::uint8_t vs  = rvs[j * kKvNvfp4Groups + (load_seg16 >> 1)];
+                const uint2 k0 = kv_nvfp4_dequant_4_bf16(static_cast<std::uint16_t>(kc & 0xffffu), ks);
+                const uint2 k1 = kv_nvfp4_dequant_4_bf16(static_cast<std::uint16_t>(kc >> 16), ks);
+                const uint2 v0 = kv_nvfp4_dequant_4_bf16(static_cast<std::uint16_t>(vc & 0xffffu), vs);
+                const uint2 v1 = kv_nvfp4_dequant_4_bf16(static_cast<std::uint16_t>(vc >> 16), vs);
+                *reinterpret_cast<uint4*>(sK + swz256b(j, load_seg16)) = make_uint4(k0.x, k0.y, k1.x, k1.y);
+                *reinterpret_cast<uint4*>(sV + swz256b(j, load_seg16)) = make_uint4(v0.x, v0.y, v1.x, v1.y);
             }
         }
         __syncthreads();
@@ -393,9 +437,15 @@ __global__ __launch_bounds__(128, 3) void attn_decode_gqa16_mma_split_kernel(
     constexpr int kBN        = 32;
     constexpr int kStages    = (Mode == KvSourceMode::GlobalNvfp4) ? 1 : 2;
     constexpr int kTileBytes = kBN * kD * sizeof(__nv_bfloat16); // 8 KB
-    __shared__ __align__(128) unsigned char smem[kStages * 2 * kTileBytes];
+    constexpr int kFp4RawBytes =
+        (Mode == KvSourceMode::GlobalNvfp4) ? (2 * 2 * kBN * (kKvNvfp4CodeBytes + kKvNvfp4Groups)) : 0; // 9216 B
+    __shared__ __align__(128) unsigned char smem[kStages * 2 * kTileBytes + kFp4RawBytes];
     unsigned char* sK_base = smem;
     unsigned char* sV_base = smem + kStages * kTileBytes;
+    unsigned char* sRaw_k  = sV_base + kStages * kTileBytes;
+    unsigned char* sRaw_v  = sRaw_k + 2 * kBN * kKvNvfp4CodeBytes;
+    unsigned char* sRaw_ks = sRaw_v + 2 * kBN * kKvNvfp4CodeBytes;
+    unsigned char* sRaw_vs = sRaw_ks + 2 * kBN * kKvNvfp4Groups;
 
     const int split     = static_cast<int>(blockIdx.x);
     const int kv_head   = static_cast<int>(blockIdx.y);
@@ -524,7 +574,38 @@ __global__ __launch_bounds__(128, 3) void attn_decode_gqa16_mma_split_kernel(
         cp_commit();
     };
 
+    auto stage_fp4_kv = [&](int st, int kb) {
+        const int r_row = tid >> 2;
+        const int r_col = tid & 3;
+        const int kp    = kb + r_row;
+        unsigned char* dk = sRaw_k + (st * kBN + r_row) * kKvNvfp4CodeBytes + r_col * 16;
+        unsigned char* dv = sRaw_v + (st * kBN + r_row) * kKvNvfp4CodeBytes + r_col * 16;
+        if (kp < s_end) {
+            const std::int64_t coff = global_kv_offset<kKvNvfp4CodeBytes>(kp, kv_head, r_col * 16);
+            l2::cp_async16<l2::Evict::first>(dk, gkv_kc_c + coff, pol_first);
+            l2::cp_async16<l2::Evict::first>(dv, gkv_vc_c + coff, pol_first);
+        } else {
+            *reinterpret_cast<uint4*>(dk) = make_uint4(0u, 0u, 0u, 0u);
+            *reinterpret_cast<uint4*>(dv) = make_uint4(0u, 0u, 0u, 0u);
+        }
+        if (tid < kBN) {
+            const int skp = kb + tid;
+            unsigned char* dks = sRaw_ks + (st * kBN + tid) * kKvNvfp4Groups;
+            unsigned char* dvs = sRaw_vs + (st * kBN + tid) * kKvNvfp4Groups;
+            if (skp < s_end) {
+                const std::int64_t soff = global_kv_offset<kKvNvfp4Groups>(skp, kv_head, 0);
+                cp_async8(dks, gkv_ks_c + soff, 8);
+                cp_async8(dvs, gkv_vs_c + soff, 8);
+            } else {
+                *reinterpret_cast<uint2*>(dks) = make_uint2(0u, 0u);
+                *reinterpret_cast<uint2*>(dvs) = make_uint2(0u, 0u);
+            }
+        }
+        cp_commit();
+    };
+
     if constexpr (kStages == 2) { stage_bf16_kv(0, s_beg); }
+    else if constexpr (Mode == KvSourceMode::GlobalNvfp4) { stage_fp4_kv(0, s_beg); }
 
     for (int kb = s_beg, it = 0; kb < s_end; kb += kBN, ++it) {
         int cur_st = 0;
@@ -537,32 +618,33 @@ __global__ __launch_bounds__(128, 3) void attn_decode_gqa16_mma_split_kernel(
                 cp_wait<0>();
             }
         } else {
+            const int raw_st = it & 1;
+            if (kb + kBN < s_end) {
+                stage_fp4_kv(raw_st ^ 1, kb + kBN);
+                cp_wait<1>();
+            } else {
+                cp_wait<0>();
+            }
+            __syncthreads();
             unsigned char* sK = sK_base;
             unsigned char* sV = sV_base;
+            const unsigned char* rk = sRaw_k + raw_st * kBN * kKvNvfp4CodeBytes;
+            const unsigned char* rv = sRaw_v + raw_st * kBN * kKvNvfp4CodeBytes;
+            const unsigned char* rks = sRaw_ks + raw_st * kBN * kKvNvfp4Groups;
+            const unsigned char* rvs = sRaw_vs + raw_st * kBN * kKvNvfp4Groups;
 #pragma unroll
             for (int pass = 0; pass < 4; ++pass) {
-                const int j  = pass * 8 + load_row_off;
-                const int kp = kb + j;
-                uint4 kv_val = make_uint4(0u, 0u, 0u, 0u);
-                uint4 vv_val = make_uint4(0u, 0u, 0u, 0u);
-                if (kp < s_end) {
-                    const std::int64_t coff =
-                        global_kv_offset<kKvNvfp4CodeBytes>(kp, kv_head, load_seg16 * 4);
-                    const std::int64_t soff =
-                        global_kv_offset<kKvNvfp4Groups>(kp, kv_head, load_seg16 >> 1);
-                    const std::uint32_t kc = *reinterpret_cast<const std::uint32_t*>(gkv_kc_c + coff);
-                    const std::uint32_t vc = *reinterpret_cast<const std::uint32_t*>(gkv_vc_c + coff);
-                    const std::uint8_t ks  = gkv_ks_c[soff];
-                    const std::uint8_t vs  = gkv_vs_c[soff];
-                    const uint2 k0 = kv_nvfp4_dequant_4_bf16(static_cast<std::uint16_t>(kc & 0xffffu), ks);
-                    const uint2 k1 = kv_nvfp4_dequant_4_bf16(static_cast<std::uint16_t>(kc >> 16), ks);
-                    const uint2 v0 = kv_nvfp4_dequant_4_bf16(static_cast<std::uint16_t>(vc & 0xffffu), vs);
-                    const uint2 v1 = kv_nvfp4_dequant_4_bf16(static_cast<std::uint16_t>(vc >> 16), vs);
-                    kv_val         = make_uint4(k0.x, k0.y, k1.x, k1.y);
-                    vv_val         = make_uint4(v0.x, v0.y, v1.x, v1.y);
-                }
-                *reinterpret_cast<uint4*>(sK + swz256b(j, load_seg16)) = kv_val;
-                *reinterpret_cast<uint4*>(sV + swz256b(j, load_seg16)) = vv_val;
+                const int j            = pass * 8 + load_row_off;
+                const std::uint32_t kc = *reinterpret_cast<const std::uint32_t*>(rk + j * kKvNvfp4CodeBytes + load_seg16 * 4);
+                const std::uint32_t vc = *reinterpret_cast<const std::uint32_t*>(rv + j * kKvNvfp4CodeBytes + load_seg16 * 4);
+                const std::uint8_t ks  = rks[j * kKvNvfp4Groups + (load_seg16 >> 1)];
+                const std::uint8_t vs  = rvs[j * kKvNvfp4Groups + (load_seg16 >> 1)];
+                const uint2 k0 = kv_nvfp4_dequant_4_bf16(static_cast<std::uint16_t>(kc & 0xffffu), ks);
+                const uint2 k1 = kv_nvfp4_dequant_4_bf16(static_cast<std::uint16_t>(kc >> 16), ks);
+                const uint2 v0 = kv_nvfp4_dequant_4_bf16(static_cast<std::uint16_t>(vc & 0xffffu), vs);
+                const uint2 v1 = kv_nvfp4_dequant_4_bf16(static_cast<std::uint16_t>(vc >> 16), vs);
+                *reinterpret_cast<uint4*>(sK + swz256b(j, load_seg16)) = make_uint4(k0.x, k0.y, k1.x, k1.y);
+                *reinterpret_cast<uint4*>(sV + swz256b(j, load_seg16)) = make_uint4(v0.x, v0.y, v1.x, v1.y);
             }
         }
         __syncthreads();
