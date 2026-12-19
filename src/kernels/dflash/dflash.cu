@@ -199,11 +199,10 @@ __global__ __launch_bounds__(64) void dflash_context_kv_write_all_kernel(
 // Y[B, N] = X[B, 6656] * W[N, 6656]^T for B <= 16, N % 16 == 0 (N = 1664 or 256).
 // 4 warps/CTA, 16 output rows/CTA, double-buffered L2::evict_first streaming weight loads overlapped
 // ahead of pdl_wait() with mma_bf16 over K=6656.
-template <bool OutFp32>
-__global__ __launch_bounds__(128, 6) void dflash_bf16_linear_small_b_kernel(
+template <bool OutFp32, int kWarps = 12, int kMinBlk = 2>
+__global__ __launch_bounds__(kWarps * 32, kMinBlk) void dflash_bf16_linear_small_b_kernel(
     const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ w, std::int32_t B,
     std::int32_t N, __nv_bfloat16* __restrict__ out_bf16, float* __restrict__ out_f32) {
-    constexpr int kWarps = 4;
     __shared__ float red[kWarps][8][32];
 
     const int tile = static_cast<int>(blockIdx.x);
@@ -220,10 +219,10 @@ __global__ __launch_bounds__(128, 6) void dflash_bf16_linear_small_b_kernel(
     const std::uint64_t pol    = l2::policy<l2::Evict::first>();
 
     // Issue the first weight loads BEFORE pdl_wait() so DRAM fetch overlaps the preceding kernel!
-    constexpr int kChunks = kH / 32; // 208 (multiple of 16 -> 13 iters per warp)
+    constexpr int kChunks = kH / 32; // 208
     const int c0          = 4 * warp + t;
-    uint4 nxt_wa          = l2::ld_stream<l2::Evict::first>(wrow0 + (c0 << 5), pol);
-    uint4 nxt_wb          = l2::ld_stream<l2::Evict::first>(wrow1 + (c0 << 5), pol);
+    uint4 nxt_wa          = (c0 < kChunks) ? l2::ld_stream<l2::Evict::first>(wrow0 + (c0 << 5), pol) : make_uint4(0u, 0u, 0u, 0u);
+    uint4 nxt_wb          = (c0 < kChunks) ? l2::ld_stream<l2::Evict::first>(wrow1 + (c0 << 5), pol) : make_uint4(0u, 0u, 0u, 0u);
 
     pdl_wait();
     const __nv_bfloat16* xc    = pdl_coherent(x);
@@ -1041,11 +1040,11 @@ void dflash_bf16_linear_small_b(const __nv_bfloat16* x, const __nv_bfloat16* w, 
         throw std::invalid_argument("dflash_bf16_linear_small_b: invalid B or N");
     }
     if (out_f32 != nullptr) {
-        CUDA_CHECK(pdl_launch(dflash_bf16_linear_small_b_kernel<true>, dim3(unsigned(N / 16)),
-                              dim3(128), 0, stream, x, w, B, N, nullptr, out_f32));
+        CUDA_CHECK(pdl_launch(dflash_bf16_linear_small_b_kernel<true, 12, 2>, dim3(unsigned(N / 16)),
+                              dim3(384), 0, stream, x, w, B, N, nullptr, out_f32));
     } else {
-        CUDA_CHECK(pdl_launch(dflash_bf16_linear_small_b_kernel<false>, dim3(unsigned(N / 16)),
-                              dim3(128), 0, stream, x, w, B, N, out_bf16, nullptr));
+        CUDA_CHECK(pdl_launch(dflash_bf16_linear_small_b_kernel<false, 12, 2>, dim3(unsigned(N / 16)),
+                              dim3(384), 0, stream, x, w, B, N, out_bf16, nullptr));
     }
 }
 
