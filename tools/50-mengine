@@ -1,0 +1,9 @@
+{
+    "rules": [
+        { "pattern": { "feature": "procname", "matches": "mengine" }, "profile": [ "0x166c5e", 0 ] },
+        { "pattern": { "feature": "procname", "matches": "mengine-serve" }, "profile": [ "0x166c5e", 0 ] },
+        { "pattern": { "feature": "procname", "matches": "mengine-bench" }, "profile": [ "0x166c5e", 0 ] },
+        { "pattern": { "feature": "procname", "matches": "mengine-profile" }, "profile": [ "0x166c5e", 0 ] },
+        { "pattern": { "feature": "procname", "matches": "mengine-ablate" }, "profile": [ "0x166c5e", 0 ] }
+    ]
+}

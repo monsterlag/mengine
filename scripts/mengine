@@ -1,0 +1,316 @@
+#!/usr/bin/env bash
+# mengine: ergonomic CLI & daemon launcher for Meta Muse Glimmer 1.5 (30B dense NVFP4 + DFlash-2).
+set -euo pipefail
+
+SELF="$(readlink -f -- "${BASH_SOURCE[0]}")"
+ROOT="$(cd -- "$(dirname -- "$SELF")/.." && pwd -P)"
+UNIT="mengine-serve"
+CONFIG="$HOME/.config/mengine/env"
+RUN="$ROOT/.run"
+
+if [[ -x "$ROOT/build-install/apps/mengine-serve" ]]; then
+  BUILD="$ROOT/build-install"
+else
+  BUILD="$ROOT/build"
+fi
+SERVER="$BUILD/apps/mengine-serve"
+CLI="$BUILD/apps/mengine"
+BENCH="$BUILD/apps/mengine-bench"
+PROFILER="$BUILD/apps/mengine-profile"
+ABLATE="$BUILD/apps/mengine-ablate"
+PROFILE="$BUILD/profile.env"
+
+usage() {
+  cat <<HELP
+Usage: mengine <command> [arguments]
+
+Commands
+  serve [args...]     Run OpenAI + Anthropic HTTP/SSE server in the foreground.
+  start [args...]     Start server in background (systemd --user or nohup) and wait for /health.
+  stop                Stop background server.
+  restart [args...]   Restart background server.
+  status              Show server status, /health, /v1/models, and GPU memory.
+  logs [-f]           Show server logs (-f follows).
+  chat [args...]      Run interactive or single-prompt CLI (passes args to mengine binary).
+  bench [args...]     Run mengine-bench prefill/decode/speculation benchmark.
+  profile [args...]   Run mengine-profile CUDA kernel micro-profiler.
+  ablate [args...]    Run Heretic abliteration pipeline (tools/ablate_muse.py).
+  download [args...]  Download / verify pinned Muse Glimmer 1.5 NVFP4 + DFlash-2 weights.
+  doctor              Check GPU, CUDA driver, build binaries, and checkpoint integrity.
+  update              Pull latest repo and rebuild via setup.sh --update.
+  help                Show this message.
+
+Settings (env vars or $CONFIG):
+  MENGINE_MODEL_DIR       model folder (default: abliterated NVFP4 if present, else \$ROOT/models/$profile_directory)
+  MENGINE_DFLASH_DIR      DFlash-2 drafter folder (auto-detected; set "none" to disable)
+  HOST, PORT              bind address (default: 127.0.0.1, 8004)
+  MENGINE_CTX             context length in tokens (default: 131072 on >=32 GB, 65536 on 24 GB)
+  MENGINE_PREFILL_CHUNK   prefill chunk size (default: 4096)
+  MENGINE_KV              global KV cache storage: nvfp4 (default) or bf16
+  MENGINE_SPEC            speculation backend: auto (default), dflash, lookup, none
+  MENGINE_EXTRA_ARGS      extra server flags split on whitespace
+  MENGINE_START_TIMEOUT   seconds start waits for /health (default: 120)
+
+Endpoints:
+  OpenAI:    http://HOST:PORT/v1/chat/completions  (and /v1/models, /health)
+  Anthropic: http://HOST:PORT/v1/messages          (and /v1/messages/count_tokens)
+HELP
+}
+
+say() { printf '%s\n' "$*"; }
+die() { printf 'mengine: %s\n' "$*" >&2; exit 1; }
+
+case "${1:-help}" in
+  help|-h|--help) usage; exit 0 ;;
+  update)
+    shift
+    exec bash "$ROOT/setup.sh" --update "$@"
+    ;;
+  download)
+    shift
+    exec python3 "$ROOT/scripts/download_model.py" "$@"
+    ;;
+esac
+
+# Load config file, then let explicit environment variables override.
+VARS=(MENGINE_MODEL_DIR MENGINE_DFLASH_DIR HOST PORT MENGINE_CTX MENGINE_PREFILL_CHUNK MENGINE_KV MENGINE_SPEC MENGINE_EXTRA_ARGS MENGINE_START_TIMEOUT)
+declare -A explicit=()
+for name in "${VARS[@]}"; do
+  if [[ -v $name ]]; then explicit[$name]="${!name}"; fi
+done
+if [[ -r "$CONFIG" ]]; then
+  set +u
+  # shellcheck source=/dev/null
+  source "$CONFIG"
+  set -u
+fi
+for name in "${!explicit[@]}"; do printf -v "$name" '%s' "${explicit[$name]}"; done
+
+profile_host='127.0.0.1'
+profile_port='8004'
+profile_ctx='131072'
+profile_prefill_chunk='4096'
+profile_kv='nvfp4'
+profile_spec='auto'
+profile_model_id='muse-glimmer-1.5-30b-abliterated'
+profile_directory='Muse-Glimmer-1.5-30B-NVFP4-Abliterated'
+if [[ -r "$PROFILE" ]]; then
+  # shellcheck source=/dev/null
+  source "$PROFILE"
+fi
+
+absolute() { if [[ -z "$1" || "$1" == /* ]]; then say "$1"; else say "$ROOT/$1"; fi; }
+
+HOST="${HOST:-$profile_host}"
+PORT="${PORT:-$profile_port}"
+MENGINE_CTX="${MENGINE_CTX:-$profile_ctx}"
+MENGINE_PREFILL_CHUNK="${MENGINE_PREFILL_CHUNK:-$profile_prefill_chunk}"
+MENGINE_KV="${MENGINE_KV:-$profile_kv}"
+MENGINE_SPEC="${MENGINE_SPEC:-$profile_spec}"
+MENGINE_EXTRA_ARGS="${MENGINE_EXTRA_ARGS:-}"
+MENGINE_START_TIMEOUT="${MENGINE_START_TIMEOUT:-120}"
+
+if [[ -n "${MENGINE_MODEL_DIR:-}" ]]; then
+  MENGINE_MODEL_DIR="$(absolute "$MENGINE_MODEL_DIR")"
+elif [[ -f "$ROOT/models/$profile_directory/config.json" ]]; then
+  MENGINE_MODEL_DIR="$ROOT/models/$profile_directory"
+elif [[ -f "/mnt/data/muse-glimmer-1.5/model-abliterated/config.json" ]]; then
+  MENGINE_MODEL_DIR="/mnt/data/muse-glimmer-1.5/model-abliterated"
+elif [[ -f "$ROOT/models/Muse-Glimmer-1.5-30B-NVFP4/config.json" ]]; then
+  MENGINE_MODEL_DIR="$ROOT/models/Muse-Glimmer-1.5-30B-NVFP4"
+elif [[ -f "/mnt/data/muse-glimmer-1.5/model/config.json" ]]; then
+  MENGINE_MODEL_DIR="/mnt/data/muse-glimmer-1.5/model"
+else
+  MENGINE_MODEL_DIR="$ROOT/models/$profile_directory"
+fi
+
+if [[ "${MENGINE_DFLASH_DIR:-}" == none || "${MENGINE_DFLASH_DIR:-}" == off ]]; then
+  MENGINE_DFLASH_DIR=""
+elif [[ -n "${MENGINE_DFLASH_DIR:-}" ]]; then
+  MENGINE_DFLASH_DIR="$(absolute "$MENGINE_DFLASH_DIR")"
+elif [[ -f "$MENGINE_MODEL_DIR/dflash2/config.json" ]]; then
+  MENGINE_DFLASH_DIR="$MENGINE_MODEL_DIR/dflash2"
+elif [[ -f "$(dirname "$MENGINE_MODEL_DIR")/dflash2/config.json" ]]; then
+  MENGINE_DFLASH_DIR="$(dirname "$MENGINE_MODEL_DIR")/dflash2"
+else
+  MENGINE_DFLASH_DIR=""
+fi
+
+export HOST PORT MENGINE_CTX MENGINE_PREFILL_CHUNK MENGINE_KV MENGINE_SPEC MENGINE_MODEL_DIR MENGINE_DFLASH_DIR MENGINE_EXTRA_ARGS MENGINE_START_TIMEOUT
+
+PROBE="$HOST"
+[[ "$HOST" == "0.0.0.0" || -z "$HOST" ]] && PROBE="127.0.0.1"
+BASE="http://$PROBE:$PORT"
+
+have_systemd() { command -v systemd-run >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; }
+unit_state() { systemctl --user show -p ActiveState --value "$UNIT" 2>/dev/null || true; }
+unit_running() { have_systemd && [[ "$(unit_state)" =~ ^(active|activating|reloading|deactivating)$ ]]; }
+fallback_pid() {
+  local pid
+  [[ -r "$RUN/mengine.pid" ]] || return 1
+  pid="$(<"$RUN/mengine.pid")"
+  [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null && say "$pid"
+}
+is_running() { unit_running || fallback_pid >/dev/null; }
+http_get() { curl -fsS --max-time 3 "$BASE$1" 2>/dev/null; }
+
+common_model_args() {
+  local -n _out=$1
+  _out=(--model-dir "$MENGINE_MODEL_DIR" --ctx "$MENGINE_CTX" --prefill-chunk "$MENGINE_PREFILL_CHUNK" --kv "$MENGINE_KV" --spec "$MENGINE_SPEC")
+  if [[ -n "$MENGINE_DFLASH_DIR" ]]; then
+    _out+=(--dflash-dir "$MENGINE_DFLASH_DIR")
+  fi
+}
+
+cmd_serve() {
+  [[ -x "$SERVER" ]] || die "mengine-serve not built ($SERVER). Run bash $ROOT/setup.sh."
+  [[ -f "$MENGINE_MODEL_DIR/config.json" ]] || die "Model not found in $MENGINE_MODEL_DIR. Run: mengine download"
+  local args=() extra=()
+  common_model_args args
+  args+=(--host "$HOST" --port "$PORT" --model-id "$profile_model_id")
+  if [[ -n "$MENGINE_EXTRA_ARGS" ]]; then
+    read -r -a extra <<< "$MENGINE_EXTRA_ARGS"
+  fi
+  exec "$SERVER" "${args[@]}" "${extra[@]}" "$@"
+}
+
+cmd_start() {
+  [[ -x "$SERVER" ]] || die "mengine-serve not built ($SERVER)."
+  mkdir -p "$RUN"
+  if http_get /health | grep -q '"ok"'; then
+    say "Already running: $BASE (OpenAI: $BASE/v1, Anthropic: $BASE/v1/messages)"
+    return 0
+  fi
+  if have_systemd; then
+    systemctl --user reset-failed "$UNIT" >/dev/null 2>&1 || true
+    local env=() name
+    for name in "${VARS[@]}"; do
+      [[ -v $name ]] && env+=("--setenv=$name=${!name}")
+    done
+    systemd-run --user --quiet --unit="$UNIT" --collect --service-type=exec \
+      --description="Meta Muse Glimmer 1.5 (mengine) on $HOST:$PORT" \
+      --working-directory="$ROOT" --property=TimeoutStopSec=30 \
+      "${env[@]}" "$SELF" serve "$@"
+    say "Started systemd user unit $UNIT; waiting for /health..."
+  else
+    nohup "$SELF" serve "$@" >"$RUN/mengine.log" 2>&1 &
+    echo $! >"$RUN/mengine.pid"
+    say "Started mengine-serve (pid $!); waiting for /health..."
+  fi
+  local deadline=$(( $(date +%s) + MENGINE_START_TIMEOUT ))
+  while (( $(date +%s) < deadline )); do
+    if http_get /health | grep -q '"ok"'; then
+      say "Ready: $BASE/v1 (model $profile_model_id)"
+      return 0
+    fi
+    is_running || die "mengine-serve exited before becoming ready. Check: mengine logs"
+    sleep 0.5
+  done
+  die "Timed out waiting for $BASE/health after ${MENGINE_START_TIMEOUT}s."
+}
+
+cmd_stop() {
+  if unit_running; then
+    systemctl --user stop "$UNIT"
+    say "Stopped $UNIT."
+  elif pid="$(fallback_pid)"; then
+    kill "$pid" 2>/dev/null || true
+    for _ in $(seq 1 40); do
+      kill -0 "$pid" 2>/dev/null || break
+      sleep 0.25
+    done
+    rm -f "$RUN/mengine.pid"
+    say "Stopped mengine-serve (pid $pid)."
+  else
+    say "mengine-serve is not running."
+  fi
+}
+
+cmd_status() {
+  if body="$(http_get /health)"; then
+    say "Status: running ($BASE)"
+    say "Health: $body"
+    if command -v nvidia-smi >/dev/null 2>&1; then
+      nvidia-smi --query-gpu=name,memory.used,memory.total,utilization.gpu --format=csv,noheader
+    fi
+    return 0
+  elif is_running; then
+    say "Status: starting"
+    return 1
+  else
+    say "Status: stopped"
+    return 3
+  fi
+}
+
+cmd_logs() {
+  if have_systemd && systemctl --user status "$UNIT" >/dev/null 2>&1; then
+    exec journalctl --user -u "$UNIT" -n 80 --no-pager "$@"
+  elif [[ -r "$RUN/mengine.log" ]]; then
+    if [[ "${1:-}" == -f ]]; then exec tail -f "$RUN/mengine.log"; else exec tail -n 80 "$RUN/mengine.log"; fi
+  else
+    die "No logs found."
+  fi
+}
+
+cmd_doctor() {
+  say "mengine doctor"
+  say "  Root:        $ROOT"
+  say "  Build:       $BUILD"
+  say "  Model dir:   $MENGINE_MODEL_DIR"
+  say "  DFlash dir:  ${MENGINE_DFLASH_DIR:-<disabled>}"
+  for bin in "$CLI" "$SERVER" "$BENCH" "$PROFILER" "$ABLATE"; do
+    if [[ -x "$bin" ]]; then
+      say "  Binary OK:   $(basename "$bin")"
+    else
+      say "  Binary MISS: $(basename "$bin")"
+    fi
+  done
+  if command -v nvidia-smi >/dev/null 2>&1; then
+    say "  GPU(s):"
+    nvidia-smi --query-gpu=index,name,compute_cap,memory.total,driver_version --format=csv,noheader | sed 's/^/    /'
+  else
+    say "  GPU:         nvidia-smi not found!"
+  fi
+  if [[ -f "$MENGINE_MODEL_DIR/config.json" ]]; then
+    local vargs=(--model-dir "$MENGINE_MODEL_DIR" --verify-only)
+    [[ -n "$MENGINE_DFLASH_DIR" ]] && vargs+=(--dflash-dir "$MENGINE_DFLASH_DIR") || vargs+=(--skip-dflash)
+    python3 "$ROOT/scripts/download_model.py" "${vargs[@]}"
+  else
+    say "  Model:       not present at $MENGINE_MODEL_DIR"
+  fi
+}
+
+cmd="${1:-help}"
+shift || true
+case "$cmd" in
+  serve)   cmd_serve "$@" ;;
+  start)   cmd_start "$@" ;;
+  stop)    cmd_stop ;;
+  restart) cmd_stop; cmd_start "$@" ;;
+  status)  cmd_status ;;
+  logs)    cmd_logs "$@" ;;
+  doctor)  cmd_doctor ;;
+  chat)
+    [[ -x "$CLI" ]] || die "mengine CLI binary not built ($CLI)."
+    args=(); common_model_args args
+    exec "$CLI" "${args[@]}" "$@"
+    ;;
+  bench)
+    [[ -x "$BENCH" ]] || die "mengine-bench binary not built ($BENCH)."
+    args=(); common_model_args args
+    exec "$BENCH" "${args[@]}" "$@"
+    ;;
+  profile)
+    [[ -x "$PROFILER" ]] || die "mengine-profile binary not built ($PROFILER)."
+    args=(); common_model_args args
+    exec "$PROFILER" "${args[@]}" "$@"
+    ;;
+  ablate)
+    exec python3 "$ROOT/tools/ablate_muse.py" --worker "$ABLATE" --model-dir "$MENGINE_MODEL_DIR" \
+      ${MENGINE_DFLASH_DIR:+--dflash-dir "$MENGINE_DFLASH_DIR"} "$@"
+    ;;
+  *)
+    die "Unknown command '$cmd'. Run: mengine help"
+    ;;
+esac

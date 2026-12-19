@@ -1,0 +1,6 @@
+add_library(mengine_kernels_dflash STATIC
+  dflash.cu
+)
+mengine_cuda_target(mengine_kernels_dflash)
+mengine_internal_includes(mengine_kernels_dflash)
+target_link_libraries(mengine_kernels_dflash PUBLIC mengine_core mengine_kernels_head)

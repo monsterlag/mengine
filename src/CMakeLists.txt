@@ -1,0 +1,5 @@
+foreach(component core kernels text model engine serve)
+  if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/${component}/CMakeLists.txt)
+    add_subdirectory(${component})
+  endif()
+endforeach()

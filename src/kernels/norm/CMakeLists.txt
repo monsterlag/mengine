@@ -1,0 +1,6 @@
+add_library(mengine_kernels_norm STATIC
+  norm.cu
+)
+mengine_cuda_target(mengine_kernels_norm)
+mengine_internal_includes(mengine_kernels_norm)
+target_link_libraries(mengine_kernels_norm PUBLIC mengine_core)

@@ -1,0 +1,12 @@
+build/
+build-*/
+.cuda-toolkit/
+.tools/
+.run/
+.cache/
+.pytest_cache/
+__pycache__/
+*.pyc
+compile_commands.json
+*.tmp
+*.part

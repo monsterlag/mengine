@@ -1,0 +1,7 @@
+add_library(mengine_kernels_attention STATIC
+  qk_norm_rope_kv.cu
+  attention.cu
+)
+mengine_cuda_target(mengine_kernels_attention)
+mengine_internal_includes(mengine_kernels_attention)
+target_link_libraries(mengine_kernels_attention PUBLIC mengine_core)
