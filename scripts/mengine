@@ -41,8 +41,9 @@ Commands
   help                Show this message.
 
 Settings (env vars or $CONFIG):
-  MENGINE_MODEL_DIR       model folder (default: abliterated NVFP4 if present, else \$ROOT/models/$profile_directory)
+  MENGINE_MODEL_DIR       model folder (default: \$ROOT/models/Muse-Glimmer-1.5-30B-NVFP4-Abliterated)
   MENGINE_DFLASH_DIR      DFlash-2 drafter folder (auto-detected; set "none" to disable)
+  MENGINE_BASE_MODEL      1 selects untouched Meta base weights instead of Abliterated v2
   HOST, PORT              bind address (default: 127.0.0.1, 8004)
   MENGINE_CTX             context length in tokens (default: 131072 on >=32 GB, 65536 on 24 GB)
   MENGINE_PREFILL_CHUNK   prefill chunk size (default: 4096)
@@ -60,6 +61,14 @@ HELP
 say() { printf '%s\n' "$*"; }
 die() { printf 'mengine: %s\n' "$*" >&2; exit 1; }
 
+downloader_python() {
+  if [[ -x "$ROOT/.tools/venv/bin/python" ]]; then
+    say "$ROOT/.tools/venv/bin/python"
+  else
+    command -v python3
+  fi
+}
+
 case "${1:-help}" in
   help|-h|--help) usage; exit 0 ;;
   update)
@@ -68,12 +77,12 @@ case "${1:-help}" in
     ;;
   download)
     shift
-    exec python3 "$ROOT/scripts/download_model.py" "$@"
+    exec "$(downloader_python)" "$ROOT/scripts/download_model.py" "$@"
     ;;
 esac
 
 # Load config file, then let explicit environment variables override.
-VARS=(MENGINE_MODEL_DIR MENGINE_DFLASH_DIR HOST PORT MENGINE_CTX MENGINE_PREFILL_CHUNK MENGINE_KV MENGINE_SPEC MENGINE_EXTRA_ARGS MENGINE_START_TIMEOUT)
+VARS=(MENGINE_MODEL_DIR MENGINE_DFLASH_DIR MENGINE_BASE_MODEL HOST PORT MENGINE_CTX MENGINE_PREFILL_CHUNK MENGINE_KV MENGINE_SPEC MENGINE_EXTRA_ARGS MENGINE_START_TIMEOUT)
 declare -A explicit=()
 for name in "${VARS[@]}"; do
   if [[ -v $name ]]; then explicit[$name]="${!name}"; fi
@@ -98,6 +107,10 @@ if [[ -r "$PROFILE" ]]; then
   # shellcheck source=/dev/null
   source "$PROFILE"
 fi
+if [[ "${MENGINE_BASE_MODEL:-0}" == 1 ]]; then
+  profile_model_id='muse-glimmer-1.5-30b'
+  profile_directory='Muse-Glimmer-1.5-30B-NVFP4'
+fi
 
 absolute() { if [[ -z "$1" || "$1" == /* ]]; then say "$1"; else say "$ROOT/$1"; fi; }
 
@@ -112,6 +125,10 @@ MENGINE_START_TIMEOUT="${MENGINE_START_TIMEOUT:-120}"
 
 if [[ -n "${MENGINE_MODEL_DIR:-}" ]]; then
   MENGINE_MODEL_DIR="$(absolute "$MENGINE_MODEL_DIR")"
+elif [[ "${MENGINE_BASE_MODEL:-0}" == 1 && -f "$ROOT/models/Muse-Glimmer-1.5-30B-NVFP4/config.json" ]]; then
+  MENGINE_MODEL_DIR="$ROOT/models/Muse-Glimmer-1.5-30B-NVFP4"
+elif [[ "${MENGINE_BASE_MODEL:-0}" == 1 && -f "/mnt/data/muse-glimmer-1.5/model/config.json" ]]; then
+  MENGINE_MODEL_DIR="/mnt/data/muse-glimmer-1.5/model"
 elif [[ -f "$ROOT/models/$profile_directory/config.json" ]]; then
   MENGINE_MODEL_DIR="$ROOT/models/$profile_directory"
 elif [[ -f "/mnt/data/muse-glimmer-1.5/model-abliterated/config.json" ]]; then
@@ -274,8 +291,13 @@ cmd_doctor() {
   fi
   if [[ -f "$MENGINE_MODEL_DIR/config.json" ]]; then
     local vargs=(--model-dir "$MENGINE_MODEL_DIR" --verify-only)
+    local base_name
+    base_name="$(basename "$MENGINE_MODEL_DIR")"
+    if [[ "${MENGINE_BASE_MODEL:-0}" == 1 || "$base_name" == "Muse-Glimmer-1.5-30B-NVFP4" || "$base_name" == "model" ]]; then
+      vargs+=(--base)
+    fi
     [[ -n "$MENGINE_DFLASH_DIR" ]] && vargs+=(--dflash-dir "$MENGINE_DFLASH_DIR") || vargs+=(--skip-dflash)
-    python3 "$ROOT/scripts/download_model.py" "${vargs[@]}"
+    "$(downloader_python)" "$ROOT/scripts/download_model.py" "${vargs[@]}"
   else
     say "  Model:       not present at $MENGINE_MODEL_DIR"
   fi

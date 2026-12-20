@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """Download and SHA-256 verify Meta Muse Glimmer 1.5 NVFP4 + DFlash-2 checkpoints for mengine.
 
-Uses `huggingface_hub` when installed, or falls back to pure Python stdlib parallel HTTP
-downloads with Range resume — so zero third-party packages are required!
+Defaults to the pinned Abliterated v2 checkpoint (`abliterated_nvfp4` in runtime-manifest.json).
+Pass `--base` (or set `MENGINE_BASE_MODEL=1`) to select Meta's untouched base checkpoint instead.
+
+Uses `huggingface_hub` when installed (supporting HF Xet fast downloads), or falls back to pure
+Python stdlib parallel HTTP downloads with Range resume — zero third-party packages required.
 """
 
 from __future__ import annotations
@@ -40,9 +43,12 @@ def validate_artifact(spec: dict, label: str, dir_key: str) -> dict:
     return spec
 
 
-def load_manifest(path: Path):
+def load_manifest(path: Path, use_base: bool = False):
     raw = json.loads(path.read_text(encoding="utf-8"))
-    model = validate_artifact(raw["model"], "model", "directory")
+    model_key = "model" if use_base else raw.get("default_model", "model")
+    if model_key not in raw:
+        raise ValueError(f"Model entry '{model_key}' missing from {path}")
+    model = validate_artifact(raw[model_key], model_key, "directory")
     dflash2 = validate_artifact(raw["dflash2"], "dflash2", "subdirectory") if "dflash2" in raw else None
     return model, dflash2
 
@@ -183,7 +189,11 @@ def sync_artifact(spec: dict, dest: Path, label: str, verify_only: bool) -> None
     dest.mkdir(parents=True, exist_ok=True)
     fd = os.open(dest / ".mengine-download.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "r+") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("Another download into this folder is running; waiting for it...", flush=True)
+            fcntl.flock(lock, fcntl.LOCK_EX)
         present = [n for n in files if (dest / n).exists() or (dest / n).is_symlink()]
         prev = None
         if present:
@@ -194,6 +204,7 @@ def sync_artifact(spec: dict, dest: Path, label: str, verify_only: bool) -> None
                     print(f"  Mismatch: {k}: {v}", flush=True)
                     prev = prev or previous_directory(dest)
                     set_aside(dest / k, prev / k)
+                    print(f"  Moved aside to {prev / k}", flush=True)
                 else:
                     print(f"  Verified: {k}", flush=True)
         missing = [n for n in files if not (dest / n).exists()]
@@ -214,6 +225,8 @@ def sync_artifact(spec: dict, dest: Path, label: str, verify_only: bool) -> None
                     if (dest / k).exists():
                         set_aside(dest / k, prev / k)
                 raise ValueError(f"{len(bad)} downloaded file(s) failed SHA-256 check (moved to {prev})")
+    if prev:
+        print(f"Replaced files kept in {prev}; delete once no longer needed.", flush=True)
     print(f"{label} ready: {dest}", flush=True)
 
 
@@ -222,12 +235,14 @@ def main() -> None:
     ap.add_argument("--models-dir", type=Path, help="parent folder for checkpoints")
     ap.add_argument("--model-dir", type=Path, help="exact model directory")
     ap.add_argument("--dflash-dir", type=Path, help="exact DFlash-2 directory")
+    ap.add_argument("--base", action="store_true", help="select untouched Meta base weights instead of Abliterated v2")
     ap.add_argument("--verify-only", action="store_true", help="only check SHA-256 pins")
     ap.add_argument("--skip-dflash", action="store_true", help="skip DFlash-2 drafter")
     ap.add_argument("--dflash-only", action="store_true", help="only sync DFlash-2 drafter")
     args = ap.parse_args()
 
-    model, dflash2 = load_manifest(ROOT / "runtime-manifest.json")
+    use_base = args.base or os.environ.get("MENGINE_BASE_MODEL", "") in ("1", "true", "yes", "TRUE", "YES")
+    model, dflash2 = load_manifest(ROOT / "runtime-manifest.json", use_base=use_base)
     if args.model_dir:
         dest = args.model_dir
     elif args.models_dir:

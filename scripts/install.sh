@@ -10,10 +10,10 @@ if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
   cat <<'HELP'
 Usage: bash scripts/install.sh [--download-only | --update-from COMMIT | --detect-gpu]
 
-  (default)          detect GPU, prepare CMake/Ninja/CUDA, build release mengine into
-                     build-install/, install NVIDIA P0 profile, and sync official NVFP4 weights.
+  (default)          detect GPU, prepare CMake/Ninja/CUDA 13.4, build release mengine into
+                     build-install/, install NVIDIA P0 profile, and sync Abliterated v2 NVFP4 + DFlash-2.
   --download-only    only download/verify the pinned model + DFlash-2 checkpoints.
-  --update-from REV  rebuild incremental changes and check checkpoint pins.
+  --update-from REV  rebuild incremental changes and verify/delta-download updated shards.
   --detect-gpu       print detected GPU architecture & serving profile and exit.
 
 Environment variables:
@@ -21,8 +21,10 @@ Environment variables:
   MENGINE_VRAM_TIER        auto | 24g | 32g
   MENGINE_MODEL_DIR        existing model directory to reuse
   MENGINE_DFLASH_DIR       existing DFlash-2 directory to reuse (or "none")
+  MENGINE_BASE_MODEL       1 selects untouched Meta base weights instead of Abliterated v2
   MENGINE_GPU_PROFILE      1 (default) installs ~/.nv/nvidia-application-profiles-rc.d/50-mengine
-  MENGINE_USE_SYSTEM_CUDA  1 prefers system nvcc (/opt/cuda/bin/nvcc or PATH) over private wheel
+  MENGINE_USE_SYSTEM_CUDA  auto (default) | 1 (system nvcc >= 13) | 0 (private CUDA 13.4 wheel)
+  CUDAHOSTCXX              override GCC host compiler passed to nvcc (must be GCC <= 16)
 HELP
   exit 0
 fi
@@ -41,16 +43,24 @@ elif [[ $# != 0 ]]; then
 fi
 
 TOOLS="$ROOT/.tools/venv"
-CUDA_HOME="$ROOT/.cuda-toolkit/nvidia/cu13"
+PRIVATE_CUDA_HOME="$ROOT/.cuda-toolkit/nvidia/cu13"
 BUILD="$ROOT/build-install"
+SERVER="$BUILD/apps/mengine-serve"
 PROFILE="$BUILD/profile.env"
 CONFIG="$HOME/.config/mengine/env"
 MIN_DRIVER=580
 MIN_GPU_MIB=22528
 HIGH_VRAM_MIB=30720
+USE_BASE="${MENGINE_BASE_MODEL:-0}"
+USE_SYSTEM_CUDA="${MENGINE_USE_SYSTEM_CUDA:-auto}"
 
 [[ "$(uname -s)" == Linux && ( "$(uname -m)" == x86_64 || "$(uname -m)" == aarch64 ) ]] \
   || fail "mengine requires Linux x86_64 or aarch64 with an NVIDIA GPU (>= 24 GB VRAM)."
+
+if [[ "$MODE" != detect ]]; then
+  [[ -r "$ROOT/runtime-manifest.json" ]] \
+    || fail "Missing $ROOT/runtime-manifest.json; incomplete mengine checkout."
+fi
 
 map_cc_to_arch() {
   case "$1" in
@@ -79,12 +89,67 @@ arch_label() {
   esac
 }
 
+validate_cuda_arch_list() {
+  local list="$1" entry
+  local IFS=';'
+  read -r -a _entries <<< "$list"
+  (( ${#_entries[@]} > 0 )) || return 1
+  for entry in "${_entries[@]}"; do
+    [[ "$entry" =~ ^(80|86|89|90|90a|100|100a|120|120a|121|121a)(-(real|virtual))?$ ]] || return 1
+  done
+  return 0
+}
+
+ensure_uv_venv() {
+  if [[ -x "$ROOT/.tools/bin/uv" ]]; then
+    UV="$ROOT/.tools/bin/uv"
+  elif command -v uv >/dev/null 2>&1; then
+    UV="$(command -v uv)"
+  else
+    printf 'Installing uv into .tools/bin (no shell profile changes)...\n'
+    mkdir -p "$ROOT/.tools/bin"
+    curl --fail --show-error --location --proto '=https' --tlsv1.2 https://astral.sh/uv/install.sh \
+      | env UV_UNMANAGED_INSTALL="$ROOT/.tools/bin" sh
+    UV="$ROOT/.tools/bin/uv"
+    export PATH="$ROOT/.tools/bin:$PATH"
+  fi
+  if [[ ! -x "$TOOLS/bin/python" ]]; then
+    "$UV" venv --quiet --python 3.12 "$TOOLS" 2>/dev/null || "$UV" venv --quiet "$TOOLS"
+  fi
+  TOOLS_PYTHON="$TOOLS/bin/python"
+}
+
+find_system_nvcc() {
+  local cand ver maj
+  for cand in "${CUDA_HOME_OVERRIDE:-}/bin/nvcc" /opt/cuda/bin/nvcc /usr/local/cuda/bin/nvcc "$(command -v nvcc 2>/dev/null || true)"; do
+    [[ -n "$cand" && -x "$cand" ]] || continue
+    ver="$("$cand" --version 2>/dev/null | sed -n 's/.*release \([0-9]*\)\.\([0-9]*\).*/\1.\2/p' | head -n 1)"
+    maj="${ver%%.*}"
+    if [[ "$maj" =~ ^[0-9]+$ ]] && (( maj >= 13 )); then
+      printf '%s\n' "$cand"
+      return 0
+    fi
+  done
+  return 1
+}
+
+cmake_ge_328() {
+  local bin="$1" ver maj min
+  [[ -x "$bin" ]] || return 1
+  ver="$("$bin" --version 2>/dev/null | sed -n '1s/.*version \([0-9]*\)\.\([0-9]*\).*/\1.\2/p')"
+  maj="${ver%%.*}"
+  min="${ver#*.}"
+  [[ "$maj" =~ ^[0-9]+$ && "$min" =~ ^[0-9]+$ ]] || return 1
+  (( maj > 3 || (maj == 3 && min >= 28) ))
+}
+
 DETECTED_GPU_NAME=""
 DETECTED_GPU_CC=""
 DETECTED_GPU_MIB=0
 DETECTED_ARCH=""
 CUDA_ARCH=""
 VRAM_TIER="32g"
+driver_major=0
 
 if [[ "$MODE" != download ]]; then
   command -v nvidia-smi >/dev/null || fail "nvidia-smi not found. Install the NVIDIA driver first."
@@ -98,12 +163,16 @@ if [[ "$MODE" != download ]]; then
   fi
 
   sys_mem_mib="$(awk '/^MemTotal:/ {printf "%d", $2 / 1024}' /proc/meminfo 2>/dev/null || echo 0)"
+  preferred_idx=""
+  [[ "${CUDA_VISIBLE_DEVICES:-}" =~ ^[0-9]+$ ]] && preferred_idx="$CUDA_VISIBLE_DEVICES"
   best_score=-1
   best_vram=-1
   while IFS=',' read -r idx name cc mem drv; do
+    idx="${idx#"${idx%%[![:space:]]*}"}"; idx="${idx%"${idx##*[![:space:]]}"}"
     name="${name#"${name%%[![:space:]]*}"}"; name="${name%"${name##*[![:space:]]}"}"
     cc="${cc#"${cc%%[![:space:]]*}"}"; cc="${cc%"${cc##*[![:space:]]}"}"
     mem="${mem#"${mem%%[![:space:]]*}"}"; mem="${mem%"${mem##*[![:space:]]}"}"
+    [[ -n "$preferred_idx" && "$idx" != "$preferred_idx" ]] && continue
     mem_int="${mem%%.*}"
     [[ "$mem_int" =~ ^[0-9]+$ ]] || mem_int="$sys_mem_mib"
     mapped="$(map_cc_to_arch "$cc")"
@@ -122,21 +191,35 @@ if [[ "$MODE" != download ]]; then
     fi
   done <<< "$gpus"
 
+  detected_tier="24g"
+  (( DETECTED_GPU_MIB >= HIGH_VRAM_MIB )) && detected_tier="32g"
+
+  saved_arch=""
+  saved_tier=""
+  if [[ "$MODE" == update && -r "$PROFILE" ]]; then
+    saved_arch="$(set +eu; source "$PROFILE" >/dev/null 2>&1; printf '%s' "${profile_cuda_arch:-}")" || saved_arch=""
+    saved_tier="$(set +eu; source "$PROFILE" >/dev/null 2>&1; printf '%s' "${profile_vram_tier:-}")" || saved_tier=""
+  fi
+
   if [[ -n "${MENGINE_CUDA_ARCH:-}" && "${MENGINE_CUDA_ARCH}" != auto ]]; then
+    validate_cuda_arch_list "$MENGINE_CUDA_ARCH" \
+      || fail "Invalid MENGINE_CUDA_ARCH='$MENGINE_CUDA_ARCH'."
     CUDA_ARCH="$MENGINE_CUDA_ARCH"
+    VRAM_TIER="$detected_tier"
+  elif [[ "$MODE" == update && -n "$saved_arch" ]] && validate_cuda_arch_list "$saved_arch"; then
+    CUDA_ARCH="$saved_arch"
+    VRAM_TIER="${saved_tier:-$detected_tier}"
   elif [[ -n "$DETECTED_ARCH" ]]; then
     CUDA_ARCH="$DETECTED_ARCH"
+    VRAM_TIER="$detected_tier"
   else
     CUDA_ARCH="120a"
+    VRAM_TIER="32g"
   fi
 
   if [[ "${MENGINE_VRAM_TIER:-auto}" == 24g ]]; then
     VRAM_TIER="24g"
   elif [[ "${MENGINE_VRAM_TIER:-auto}" == 32g ]]; then
-    VRAM_TIER="32g"
-  elif (( DETECTED_GPU_MIB < HIGH_VRAM_MIB )); then
-    VRAM_TIER="24g"
-  else
     VRAM_TIER="32g"
   fi
 
@@ -150,83 +233,178 @@ if [[ "$MODE" != download ]]; then
 
   printf 'Selected target: %s (%s, %d MiB VRAM -> tier %s, ctx=%d, chunk=%d)\n' \
     "$(arch_label "$CUDA_ARCH")" "$DETECTED_GPU_NAME" "$DETECTED_GPU_MIB" "$VRAM_TIER" "$PROFILE_CTX" "$PROFILE_CHUNK"
-  [[ "$MODE" == detect ]] && exit 0
+  if [[ "$MODE" == detect ]]; then
+    printf 'CUDA_ARCH=%s\nVRAM_TIER=%s\nPROFILE_CTX=%s\nPROFILE_PREFILL_CHUNK=%s\n' \
+      "$CUDA_ARCH" "$VRAM_TIER" "$PROFILE_CTX" "$PROFILE_CHUNK"
+    exit 0
+  fi
 fi
 
 # ---- Download-only shortcut ----
 if [[ "$MODE" == download ]]; then
-  python3 "$ROOT/scripts/download_model.py"
+  DL_PY="$(command -v python3)"
+  if [[ -x "$TOOLS/bin/python" ]] && "$TOOLS/bin/python" -c 'import huggingface_hub' 2>/dev/null; then
+    DL_PY="$TOOLS/bin/python"
+  elif command -v uv >/dev/null 2>&1 || [[ -x "$ROOT/.tools/bin/uv" ]]; then
+    ensure_uv_venv
+    "$UV" pip install --quiet --python "$TOOLS_PYTHON" 'huggingface_hub[hf_xet]' || true
+    "$TOOLS_PYTHON" -c 'import huggingface_hub' 2>/dev/null && DL_PY="$TOOLS_PYTHON"
+  fi
+  dl_args=()
+  [[ "$USE_BASE" == 1 ]] && dl_args+=(--base)
+  [[ "${MENGINE_DFLASH_DIR:-}" == none || "${MENGINE_DFLASH_DIR:-}" == off ]] && dl_args+=(--skip-dflash)
+  "$DL_PY" "$ROOT/scripts/download_model.py" "${dl_args[@]}"
   exit 0
 fi
 
-# ---- Find nvcc (prefer system CUDA >= 13 if available, else install private CUDA 13.4 via uv) ----
+# ---- Resolve CUDA toolkit (system CUDA >= 13 or private CUDA 13.4 wheel) ----
 NVCC_BIN=""
-if [[ -x /opt/cuda/bin/nvcc ]]; then
-  NVCC_BIN=/opt/cuda/bin/nvcc
-elif command -v nvcc >/dev/null 2>&1; then
-  NVCC_BIN="$(command -v nvcc)"
-fi
+CUDA_ROOT=""
+USING_PRIVATE_CUDA=0
 
-if [[ -n "$NVCC_BIN" ]]; then
-  nvcc_ver="$("$NVCC_BIN" --version | sed -n 's/.*release \([0-9]*\)\.\([0-9]*\).*/\1.\2/p' | head -n 1)"
-  nvcc_maj="${nvcc_ver%%.*}"
-  if [[ "$nvcc_maj" =~ ^[0-9]+$ ]] && (( nvcc_maj >= 13 )); then
+if [[ "$USE_SYSTEM_CUDA" != 0 ]]; then
+  if NVCC_BIN="$(find_system_nvcc)"; then
+    CUDA_ROOT="$(cd -- "$(dirname -- "$NVCC_BIN")/.." && pwd -P)"
+    nvcc_ver="$("$NVCC_BIN" --version | sed -n 's/.*release \([0-9]*\)\.\([0-9]*\).*/\1.\2/p' | head -n 1)"
     printf 'Using system CUDA compiler: %s (release %s)\n' "$NVCC_BIN" "$nvcc_ver"
-  else
-    NVCC_BIN=""
+  elif [[ "$USE_SYSTEM_CUDA" == 1 ]]; then
+    fail "MENGINE_USE_SYSTEM_CUDA=1 set, but no system nvcc >= 13 was found."
   fi
 fi
 
+TOOLS_PYTHON=""
+UV=""
 if [[ -z "$NVCC_BIN" ]]; then
+  USING_PRIVATE_CUDA=1
+  ensure_uv_venv
   printf 'Installing private CUDA 13.4 toolkit + build tools via uv...\n'
-  if ! command -v uv >/dev/null 2>&1; then
-    mkdir -p "$ROOT/.tools/bin"
-    curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR="$ROOT/.tools/bin" UV_NO_MODIFY_PATH=1 sh
-    export PATH="$ROOT/.tools/bin:$PATH"
-  fi
-  uv venv --quiet "$TOOLS" --python 3.12 2>/dev/null || uv venv --quiet "$TOOLS"
-  mapfile -t build_pkgs < <(python3 -c 'import json; d=json.load(open("'"$ROOT/runtime-manifest.json"'")); print("\n".join(d["runtime"]["build_tools"] + ["huggingface_hub"]))')
-  mapfile -t cuda_pkgs < <(python3 -c 'import json; d=json.load(open("'"$ROOT/runtime-manifest.json"'")); print("\n".join(d["runtime"]["cuda_packages"]))')
-  uv pip install --quiet --python "$TOOLS/bin/python" "${build_pkgs[@]}"
+  mapfile -t build_pkgs < <("$TOOLS_PYTHON" -c 'import json,sys; d=json.load(open(sys.argv[1])); print("\n".join(d["runtime"]["build_tools"] + ["huggingface_hub[hf_xet]"]))' "$ROOT/runtime-manifest.json")
+  mapfile -t cuda_pkgs < <("$TOOLS_PYTHON" -c 'import json,sys; d=json.load(open(sys.argv[1])); print("\n".join(d["runtime"]["cuda_packages"]))' "$ROOT/runtime-manifest.json")
+  "$UV" pip install --quiet --python "$TOOLS_PYTHON" "${build_pkgs[@]}"
   mkdir -p "$ROOT/.cuda-toolkit"
-  uv pip install --quiet --python "$TOOLS/bin/python" --target "$ROOT/.cuda-toolkit" "${cuda_pkgs[@]}"
-  export PATH="$TOOLS/bin:$CUDA_HOME/bin:$PATH"
-  NVCC_BIN="$CUDA_HOME/bin/nvcc"
+  "$UV" pip install --quiet --python "$TOOLS_PYTHON" --target "$ROOT/.cuda-toolkit" --no-deps "${cuda_pkgs[@]}"
+
+  ensure_link() {
+    local target="$1" link="$2"
+    if [[ -e "$link" || -L "$link" ]]; then
+      [[ "$link" -ef "$(dirname -- "$link")/$target" ]] || fail "Unexpected CUDA layout at $link."
+    else
+      ln -s "$target" "$link"
+    fi
+  }
+  ensure_link lib "$PRIVATE_CUDA_HOME/lib64"
+  ensure_link libcudart.so.13 "$PRIVATE_CUDA_HOME/lib/libcudart.so"
+  ensure_link libcublas.so.13 "$PRIVATE_CUDA_HOME/lib/libcublas.so"
+  ensure_link libcublasLt.so.13 "$PRIVATE_CUDA_HOME/lib/libcublasLt.so"
+
+  CUDA_ROOT="$PRIVATE_CUDA_HOME"
+  NVCC_BIN="$PRIVATE_CUDA_HOME/bin/nvcc"
+  [[ -x "$NVCC_BIN" ]] || fail "Incomplete private CUDA toolkit: $NVCC_BIN missing."
+  export PATH="$TOOLS/bin:$PRIVATE_CUDA_HOME/bin:$PATH"
 fi
 
-CMAKE_BIN="$(command -v cmake || echo "$TOOLS/bin/cmake")"
-NINJA_BIN="$(command -v ninja || echo "$TOOLS/bin/ninja")"
-[[ -x "$CMAKE_BIN" ]] || fail "cmake not found."
+# ---- Ensure CMake >= 3.28 and Ninja are available ----
+CMAKE_BIN="$(command -v cmake || true)"
+NINJA_BIN="$(command -v ninja || true)"
+if ! cmake_ge_328 "${CMAKE_BIN:-}" || [[ ! -x "${NINJA_BIN:-}" ]]; then
+  ensure_uv_venv
+  mapfile -t build_pkgs < <("$TOOLS_PYTHON" -c 'import json,sys; d=json.load(open(sys.argv[1])); print("\n".join(d["runtime"]["build_tools"] + ["huggingface_hub[hf_xet]"]))' "$ROOT/runtime-manifest.json")
+  "$UV" pip install --quiet --python "$TOOLS_PYTHON" "${build_pkgs[@]}"
+  CMAKE_BIN="$TOOLS/bin/cmake"
+  NINJA_BIN="$TOOLS/bin/ninja"
+fi
+[[ -x "$CMAKE_BIN" ]] || fail "cmake >= 3.28 not found."
 [[ -x "$NINJA_BIN" ]] || fail "ninja not found."
 
-# ---- Configure & Build Release ----
-printf '\nBuilding mengine (Release, CMAKE_CUDA_ARCHITECTURES=%s)...\n' "$CUDA_ARCH"
-"$CMAKE_BIN" -S "$ROOT" -B "$BUILD" -G Ninja \
-  -DCMAKE_BUILD_TYPE=Release \
-  -DCMAKE_CUDA_COMPILER="$NVCC_BIN" \
-  -DCMAKE_CUDA_ARCHITECTURES="$CUDA_ARCH" \
-  -DMENGINE_BUILD_TESTS=OFF \
-  -DMENGINE_BUILD_BENCH=ON
-"$CMAKE_BIN" --build "$BUILD" -j"$(nproc)"
+# ---- Probe CUDA host compiler (GCC <= 16) ----
+probe_arch="${CUDA_ARCH##*;}"
+probe_arch="${probe_arch%-real}"
+probe_arch="${probe_arch%-virtual}"
+probe="$(mktemp -d)"
+printf '#include <concepts>\n#include <span>\n__global__ void k() {}\nint main() { k<<<1, 1>>>(); return 0; }\n' > "$probe/probe.cu"
+if [[ -n "${CUDAHOSTCXX:-}" ]]; then
+  host_candidates=("$CUDAHOSTCXX")
+elif [[ -n "${CXX:-}" ]]; then
+  host_candidates=("$CXX")
+else
+  host_candidates=(c++ g++ g++-16 g++-15 g++-14 g++-13 g++-12)
+fi
+NVCC_HOST=""
+for cand in "${host_candidates[@]}"; do
+  cpath="$(command -v "$cand" 2>/dev/null || true)"
+  [[ -n "$cpath" ]] || continue
+  if "$NVCC_BIN" -ccbin "$cpath" -std=c++20 "-gencode=arch=compute_${probe_arch},code=sm_${probe_arch}" \
+    -c "$probe/probe.cu" -o "$probe/probe.o" >/dev/null 2>&1; then
+    NVCC_HOST="$cpath"
+    break
+  fi
+done
+rm -rf -- "$probe"
+[[ -n "$NVCC_HOST" ]] || fail "No C++20 host compiler accepted by nvcc (GCC <= 16). Install g++-14/15 or set CUDAHOSTCXX."
+printf 'CUDA host compiler: %s\n' "$NVCC_HOST"
 
-# ---- Write serving profile ----
-cat >"$PROFILE" <<EOF
-profile_host='127.0.0.1'
-profile_port='8004'
-profile_ctx='$PROFILE_CTX'
-profile_prefill_chunk='$PROFILE_CHUNK'
-profile_kv='nvfp4'
-profile_spec='auto'
-profile_model_id='muse-glimmer-1.5-30b-abliterated'
-profile_directory='Muse-Glimmer-1.5-30B-NVFP4-Abliterated'
-profile_cuda_arch='$CUDA_ARCH'
-profile_vram_tier='$VRAM_TIER'
-EOF
+# ---- Configure & Build Release ----
+available_kib="$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo 2>/dev/null || echo 33554432)"
+jobs=$(( available_kib / (2 * 1048576) ))
+(( jobs <= $(nproc) )) || jobs="$(nproc)"
+(( jobs >= 1 )) || jobs=1
+
+printf '\nBuilding mengine (Release, CMAKE_CUDA_ARCHITECTURES=%s, %d jobs)...\n' "$CUDA_ARCH" "$jobs"
+cmake_args=(
+  --preset install
+  -DCMAKE_CUDA_ARCHITECTURES="$CUDA_ARCH"
+  -DCMAKE_MAKE_PROGRAM="$NINJA_BIN"
+  -DCMAKE_CUDA_HOST_COMPILER="$NVCC_HOST"
+)
+if [[ "$USING_PRIVATE_CUDA" == 0 ]]; then
+  cmake_args+=(
+    -DCMAKE_CUDA_COMPILER="$NVCC_BIN"
+    -DCUDAToolkit_ROOT="$CUDA_ROOT"
+    -DCMAKE_BUILD_WITH_INSTALL_RPATH=OFF
+  )
+fi
+(cd "$ROOT" && "$CMAKE_BIN" "${cmake_args[@]}")
+(cd "$ROOT" && "$CMAKE_BIN" --build --preset install --parallel "$jobs")
+"$SERVER" --help >/dev/null || fail "Built server binary failed to execute ($SERVER)."
+
+# ---- Write serving profile from runtime-manifest.json ----
+python3 - "$ROOT/runtime-manifest.json" "$CUDA_ARCH" "$VRAM_TIER" "$PROFILE_CTX" "$PROFILE_CHUNK" "$USE_BASE" >"$PROFILE.tmp" <<'PY'
+import json
+import shlex
+import sys
+
+manifest_path, cuda_arch, vram_tier, ctx, chunk, use_base = sys.argv[1:7]
+with open(manifest_path, encoding="utf-8") as f:
+    m = json.load(f)
+serving = m["serving"]
+model_key = "model" if use_base in ("1", "true", "yes", "TRUE", "YES") else m.get("default_model", "model")
+model = m[model_key]
+model_id = "muse-glimmer-1.5-30b" if model_key == "model" else serving["model_id"]
+
+print("# Written by scripts/install.sh from runtime-manifest.json; sourced by scripts/mengine.")
+for k, v in (
+    ("host", serving["host"]),
+    ("port", serving["port"]),
+    ("ctx", ctx),
+    ("prefill_chunk", chunk),
+    ("kv", serving["kv"]),
+    ("spec", serving["spec"]),
+    ("model_id", model_id),
+    ("directory", model["directory"]),
+    ("cuda_arch", cuda_arch),
+    ("vram_tier", vram_tier),
+):
+    print(f"profile_{k}={shlex.quote(str(v))}")
+PY
+mv -f -- "$PROFILE.tmp" "$PROFILE"
 
 # ---- Optional NVIDIA P0 clock profile (driver >= 595) ----
-if [[ "${MENGINE_GPU_PROFILE:-1}" != 0 && -f "$ROOT/tools/50-mengine" ]]; then
-  mkdir -p "$HOME/.nv/nvidia-application-profiles-rc.d"
-  cp "$ROOT/tools/50-mengine" "$HOME/.nv/nvidia-application-profiles-rc.d/50-mengine"
+NV_PROFILE="$HOME/.nv/nvidia-application-profiles-rc.d/50-mengine"
+if [[ "${MENGINE_GPU_PROFILE:-1}" == 0 ]]; then
+  rm -f -- "$NV_PROFILE"
+elif [[ -f "$ROOT/tools/50-mengine" ]] && (( driver_major >= 595 )); then
+  mkdir -p "$(dirname "$NV_PROFILE")"
+  cp -f "$ROOT/tools/50-mengine" "$NV_PROFILE"
 fi
 
 # ---- Save explicit model dir into ~/.config/mengine/env if provided ----
@@ -235,15 +413,21 @@ if [[ -n "${MENGINE_MODEL_DIR:-}" ]]; then
   {
     printf 'MENGINE_MODEL_DIR=%q\n' "$MENGINE_MODEL_DIR"
     [[ -n "${MENGINE_DFLASH_DIR:-}" ]] && printf 'MENGINE_DFLASH_DIR=%q\n' "$MENGINE_DFLASH_DIR"
+    [[ "$USE_BASE" == 1 ]] && printf 'MENGINE_BASE_MODEL=1\n'
   } >"$CONFIG"
 fi
 
 # ---- Sync / Verify pinned checkpoints ----
-if [[ -z "${MENGINE_MODEL_DIR:-}" && -f "/mnt/data/muse-glimmer-1.5/model-abliterated/config.json" ]]; then
+if [[ -z "${MENGINE_MODEL_DIR:-}" && "$USE_BASE" != 1 && -f "/mnt/data/muse-glimmer-1.5/model-abliterated/config.json" ]]; then
   printf '\nUsing local v2 Oblique abliterated checkpoint: /mnt/data/muse-glimmer-1.5/model-abliterated\n'
 else
-  printf '\nSyncing pinned Meta Muse Glimmer 1.5 NVFP4 + DFlash-2 checkpoints...\n'
-  python3 "$ROOT/scripts/download_model.py"
+  printf '\nSyncing pinned Muse Glimmer 1.5 NVFP4 + DFlash-2 checkpoints...\n'
+  DL_PY="$(command -v python3)"
+  [[ -n "$TOOLS_PYTHON" && -x "$TOOLS_PYTHON" ]] && DL_PY="$TOOLS_PYTHON"
+  dl_args=()
+  [[ "$USE_BASE" == 1 ]] && dl_args+=(--base)
+  [[ "${MENGINE_DFLASH_DIR:-}" == none || "${MENGINE_DFLASH_DIR:-}" == off ]] && dl_args+=(--skip-dflash)
+  "$DL_PY" "$ROOT/scripts/download_model.py" "${dl_args[@]}"
 fi
 
 printf '\nDone! Built executables in %s/apps/:\n' "$BUILD"
