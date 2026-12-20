@@ -10,15 +10,52 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <vector>
+
+namespace {
+std::filesystem::path find_model_dir() {
+    namespace fs = std::filesystem;
+    std::vector<fs::path> cands;
+    if (const char* env = std::getenv("MENGINE_MODEL_DIR"); env && *env) cands.emplace_back(env);
+    cands.emplace_back("models/Muse-Glimmer-1.5-30B-NVFP4-Abliterated");
+    cands.emplace_back("models/Muse-Glimmer-1.5-30B-NVFP4");
+    cands.emplace_back("../models/Muse-Glimmer-1.5-30B-NVFP4-Abliterated");
+    cands.emplace_back("../models/Muse-Glimmer-1.5-30B-NVFP4");
+    cands.emplace_back("/mnt/data/muse-glimmer-1.5/model-abliterated");
+    cands.emplace_back("/mnt/data/muse-glimmer-1.5/model");
+    for (const auto& d : cands) {
+        if (fs::is_regular_file(d / "config.json")) return d;
+    }
+    return {};
+}
+
+std::filesystem::path find_dflash_dir(const std::filesystem::path& model_dir) {
+    namespace fs = std::filesystem;
+    std::vector<fs::path> cands;
+    if (const char* env = std::getenv("MENGINE_DFLASH_DIR"); env && *env) cands.emplace_back(env);
+    cands.emplace_back(model_dir / "dflash2");
+    cands.emplace_back(model_dir.parent_path() / "dflash2");
+    for (const auto& d : cands) {
+        if (fs::is_regular_file(d / "config.json")) return d;
+    }
+    return {};
+}
+} // namespace
 
 int main() {
     using namespace mengine;
     using namespace mengine::model;
 
+    const auto model_dir = find_model_dir();
+    if (model_dir.empty()) {
+        std::printf("SKIP: no Muse Glimmer 1.5 checkpoint found (set MENGINE_MODEL_DIR to run)\n");
+        return 0;
+    }
+
     RuntimeOptions opts{};
-    opts.model_dir     = "/mnt/data/muse-glimmer-1.5/model";
-    opts.dflash_dir    = "/mnt/data/muse-glimmer-1.5/dflash2";
+    opts.model_dir     = model_dir;
+    opts.dflash_dir    = find_dflash_dir(model_dir);
     opts.max_context   = 16384;
     opts.prefill_chunk = 4096;
     opts.kv_cache      = KvCacheStorage::NVFP4;

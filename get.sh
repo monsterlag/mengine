@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # One-line install:
-#   curl -fsSL https://raw.githubusercontent.com/satellitedown/mengine/master/get.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/satellitedown/mengine/main/get.sh | bash
 # Clones mengine to ~/mengine (or $MENGINE_DIR) and opens its interactive setup menu:
 # choose 1 to install, then 3 to start the server (or 5 to install ~/.local/bin/mengine).
 # Everything happens inside main, which runs only once this whole file has been downloaded.

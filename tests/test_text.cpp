@@ -10,11 +10,30 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <iostream>
 #include <string>
 #include <vector>
 
 namespace {
+
+std::filesystem::path find_model_dir() {
+    namespace fs = std::filesystem;
+    std::vector<fs::path> candidates;
+    if (const char* env = std::getenv("MENGINE_MODEL_DIR"); env && *env) {
+        candidates.emplace_back(env);
+    }
+    candidates.emplace_back("models/Muse-Glimmer-1.5-30B-NVFP4-Abliterated");
+    candidates.emplace_back("models/Muse-Glimmer-1.5-30B-NVFP4");
+    candidates.emplace_back("../models/Muse-Glimmer-1.5-30B-NVFP4-Abliterated");
+    candidates.emplace_back("../models/Muse-Glimmer-1.5-30B-NVFP4");
+    candidates.emplace_back("/mnt/data/muse-glimmer-1.5/model-abliterated");
+    candidates.emplace_back("/mnt/data/muse-glimmer-1.5/model");
+    for (const auto& dir : candidates) {
+        if (fs::is_regular_file(dir / "tokenizer.json")) return dir;
+    }
+    return {};
+}
 
 int g_fail = 0;
 
@@ -43,7 +62,11 @@ int main() {
     using namespace mengine;
     using namespace mengine::text;
 
-    const std::filesystem::path model_dir = "/mnt/data/muse-glimmer-1.5/model";
+    const std::filesystem::path model_dir = find_model_dir();
+    if (model_dir.empty()) {
+        std::printf("SKIP: no Muse Glimmer 1.5 tokenizer found (set MENGINE_MODEL_DIR to run)\n");
+        return 0;
+    }
     auto fe                               = TextFrontend::load(model_dir);
     const Tokenizer& tok                  = fe.tokenizer();
     std::printf("Loaded tokenizer: vocab=%d\n", tok.vocab_size());

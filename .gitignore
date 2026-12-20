@@ -1,5 +1,6 @@
 build/
 build-*/
+models/
 .cuda-toolkit/
 .tools/
 .run/

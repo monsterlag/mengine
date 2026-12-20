@@ -168,7 +168,7 @@ update_repo() {
     return 1
   fi
   before="$(git -C "$ROOT" rev-parse HEAD)" || return 1
-  branch="$(git -C "$ROOT" symbolic-ref --short HEAD 2>/dev/null || echo master)"
+  branch="$(git -C "$ROOT" symbolic-ref --short HEAD 2>/dev/null || echo main)"
   printf '\nFetching latest mengine (%s)...\n' "$branch"
   git -C "$ROOT" fetch --quiet origin "$branch" || return 1
   if ! git -C "$ROOT" merge --quiet --ff-only FETCH_HEAD; then

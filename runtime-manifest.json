@@ -88,7 +88,7 @@
   "abliterated_nvfp4": {
     "repo_id": "satellitedown/Muse-Glimmer-1.5-30B-NVFP4-Abliterated",
     "gguf_repo_id": "satellitedown/Muse-Glimmer-1.5-30B-Abliterated-GGUF",
-    "revision": "8b14cc34a47ec632c454b84cdced3fc8ffe300b9",
+    "revision": "38849ff6a99445e569a080c5f5445101ad969091",
     "version": "1.5-oblique-v2-O004",
     "release_notes": "Default mengine checkpoint: 116.5K-token Oblique Ridge-LDA v2 (18 rank-1 o_proj edits, 0 MLP edits, 4/5 shards byte-identical to Meta). kld_ans=0.01272, kld_ood=0.00144, JBB-50=0/50.",
     "directory": "Muse-Glimmer-1.5-30B-NVFP4-Abliterated",
