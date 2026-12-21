@@ -4,7 +4,7 @@
 
 **High-throughput C++20 / CUDA inference engine for Meta Muse Glimmer 1.5 (30B NVFP4) on NVIDIA Blackwell, Ada, Ampere, and DGX Spark GPUs.**
 
-[![Version](https://img.shields.io/badge/Version-1.0-00C853.svg?style=flat-square)](https://github.com/satellitedown/mengine/releases/tag/v1.0)
+[![Version](https://img.shields.io/badge/Version-1.1-00C853.svg?style=flat-square)](https://github.com/satellitedown/mengine/releases/tag/v1.1)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg?style=flat-square)](LICENSE)
 [![CUDA](https://img.shields.io/badge/CUDA-13.4+-76B900.svg?style=flat-square&logo=nvidia&logoColor=white)](#supported-gpus)
 [![Architecture](https://img.shields.io/badge/Arch-sm__86_|_sm__89_|_sm__120a_|_sm__121a-111111.svg?style=flat-square)](#supported-gpus)
