@@ -4,18 +4,31 @@
 
 #include "mengine/types.h"
 #include "text/chat_template.h"
+#include "text/image_processor.h"
 #include "text/tokenizer.h"
 #include "text/tool_call_parser.h"
 
+#include <cstdint>
 #include <filesystem>
 #include <vector>
 
 namespace mengine::text {
 
+struct PreparedImageSpan {
+    std::int32_t token_offset = 0; // index of first <|patch|> token in token_ids
+    std::int32_t num_tokens   = 0; // (grid_h / 2) * (grid_w / 2)
+    ProcessedImage image;
+};
+
 struct PreparedText {
     PromptSummary summary;
     PromptPreparationStats stats;
     std::vector<TokenId> token_ids;
+    // Vision-safe prefix-cache sequence: identical to token_ids except <|patch|> positions hold
+    // deterministic negative hashes of (image content_hash, grid_h, grid_w, patch_index) so
+    // different images of identical size never collide on KV prefix reuse.
+    std::vector<TokenId> cache_key_ids;
+    std::vector<PreparedImageSpan> image_spans;
     ToolSchemaMap tool_schemas;
     bool allow_prefix_reuse = true;
 };

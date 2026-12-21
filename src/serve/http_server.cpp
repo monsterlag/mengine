@@ -100,6 +100,43 @@ ChatRole parse_role(std::string_view r) {
     throw RequestError(RequestErrorKind::InvalidRequest, "unsupported message role: " + std::string(r));
 }
 
+std::string extract_openai_image_url(const json& part) {
+    if (part.contains("image_url")) {
+        const auto& iu = part["image_url"];
+        if (iu.is_string()) return iu.get<std::string>();
+        if (iu.is_object() && iu.contains("url") && iu["url"].is_string()) {
+            return iu["url"].get<std::string>();
+        }
+    }
+    if (part.contains("url") && part["url"].is_string()) {
+        return part["url"].get<std::string>();
+    }
+    throw RequestError(RequestErrorKind::InvalidRequest,
+                       "image_url content part requires a string url");
+}
+
+std::string extract_anthropic_image_uri(const json& blk) {
+    if (!blk.contains("source") || !blk["source"].is_object()) {
+        throw RequestError(RequestErrorKind::InvalidRequest,
+                           "Anthropic image block requires a source object");
+    }
+    const auto& src       = blk["source"];
+    const std::string st  = src.value("type", std::string{});
+    if (st == "base64") {
+        const std::string media = src.value("media_type", std::string("image/png"));
+        if (!src.contains("data") || !src["data"].is_string() || src["data"].get<std::string>().empty()) {
+            throw RequestError(RequestErrorKind::InvalidRequest,
+                               "Anthropic base64 image source requires non-empty string data");
+        }
+        return "data:" + media + ";base64," + src["data"].get<std::string>();
+    }
+    if (st == "url" && src.contains("url") && src["url"].is_string()) {
+        return src["url"].get<std::string>();
+    }
+    throw RequestError(RequestErrorKind::InvalidRequest,
+                       "Anthropic image source type must be 'base64' (or data URI 'url')");
+}
+
 void parse_openai_content(const json& c, ChatMessage& out) {
     if (c.is_null()) return;
     if (c.is_string()) {
@@ -112,9 +149,8 @@ void parse_openai_content(const json& c, ChatMessage& out) {
             const std::string t = part.value("type", std::string{});
             if (t == "text" || t == "input_text" || t == "output_text") {
                 out.parts.push_back(MessagePart{MessagePart::Kind::Text, part.value("text", std::string{}), {}});
-            } else if (t == "image_url" || t == "image" || t == "input_image") {
-                throw RequestError(RequestErrorKind::InvalidRequest,
-                                   "image inputs are not yet supported in mengine text v1");
+            } else if (t == "image_url" || t == "input_image" || t == "image") {
+                out.parts.push_back(MessagePart{MessagePart::Kind::ImageUrl, {}, extract_openai_image_url(part)});
             }
         }
         return;
@@ -334,15 +370,29 @@ ParsedAnthropicReq parse_anthropic_request(const json& body, const ServeOptions&
             }
             req.prompt.messages.push_back(std::move(m));
         } else if (role_str == "user") {
-            std::string user_text;
+            std::vector<MessagePart> user_parts;
+            auto flush_user = [&]() {
+                if (user_parts.empty()) return;
+                ChatMessage um{};
+                um.role = ChatRole::User;
+                bool has_image = false;
+                for (const auto& p : user_parts) {
+                    if (p.kind == MessagePart::Kind::ImageUrl) has_image = true;
+                }
+                if (has_image) {
+                    um.parts = std::move(user_parts);
+                } else {
+                    for (const auto& p : user_parts) um.content += p.text;
+                    user_parts.clear();
+                }
+                req.prompt.messages.push_back(std::move(um));
+                user_parts.clear();
+            };
             for (const auto& blk : content) {
                 if (!blk.is_object()) continue;
                 const std::string bt = blk.value("type", std::string{});
                 if (bt == "tool_result") {
-                    if (!user_text.empty()) {
-                        req.prompt.messages.push_back(ChatMessage{ChatRole::User, std::move(user_text)});
-                        user_text.clear();
-                    }
+                    flush_user();
                     ChatMessage tm{};
                     tm.role         = ChatRole::Tool;
                     tm.tool_call_id = blk.value("tool_use_id", std::string{});
@@ -352,24 +402,37 @@ ParsedAnthropicReq parse_anthropic_request(const json& body, const ServeOptions&
                         if (blk["content"].is_string()) {
                             tm.content = blk["content"].get<std::string>();
                         } else if (blk["content"].is_array()) {
+                            bool tool_has_img = false;
+                            std::vector<MessagePart> tparts;
                             for (const auto& p : blk["content"]) {
-                                if (p.is_object() && p.value("type", std::string{}) == "text") {
-                                    tm.content += p.value("text", std::string{});
+                                if (!p.is_object()) continue;
+                                const std::string pt = p.value("type", std::string{});
+                                if (pt == "text") {
+                                    tparts.push_back(
+                                        MessagePart{MessagePart::Kind::Text, p.value("text", std::string{}), {}});
+                                } else if (pt == "image") {
+                                    tool_has_img = true;
+                                    tparts.push_back(MessagePart{
+                                        MessagePart::Kind::ImageUrl, {}, extract_anthropic_image_uri(p)});
                                 }
+                            }
+                            if (tool_has_img) {
+                                tm.parts = std::move(tparts);
+                            } else {
+                                for (const auto& p : tparts) tm.content += p.text;
                             }
                         }
                     }
                     req.prompt.messages.push_back(std::move(tm));
                 } else if (bt == "text") {
-                    user_text += blk.value("text", std::string{});
+                    user_parts.push_back(
+                        MessagePart{MessagePart::Kind::Text, blk.value("text", std::string{}), {}});
                 } else if (bt == "image") {
-                    throw RequestError(RequestErrorKind::InvalidRequest,
-                                       "image blocks are not yet supported in mengine text v1");
+                    user_parts.push_back(MessagePart{
+                        MessagePart::Kind::ImageUrl, {}, extract_anthropic_image_uri(blk)});
                 }
             }
-            if (!user_text.empty()) {
-                req.prompt.messages.push_back(ChatMessage{ChatRole::User, std::move(user_text)});
-            }
+            flush_user();
         }
     }
 
@@ -568,6 +631,7 @@ void HttpServer::handle_health(const httplib::Request&, httplib::Response& res) 
         {"model", options_.model_id},
         {"max_context", mem.max_context},
         {"kv_cache", kv_cache_storage_name(mem.kv_cache)},
+        {"vision", mem.vision_weight_bytes > 0},
         {"requests", st.requests},
         {"waiting_requests", st.waiting_requests},
         {"active_request", st.active_request},

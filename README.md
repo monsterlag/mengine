@@ -52,7 +52,7 @@ mengine update   # pull updates, rebuild, and delta-download changed shards only
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | **RTX 5090** | 13,589 tok/s | **16,364 tok/s** | **16,358 tok/s** | 15,445 tok/s | 12,562 tok/s |
 
-> All default modes are **100% lossless** (exact speculative verification). Fits in **`17.36 GiB` VRAM** (`14.60` target + `1.74` DFlash-2 + `1.02` state/workspace) with **`2.12 s`** cold load + CUDA graph warmup.
+> All default modes are **100% lossless** (exact speculative verification). Fits in **`17.36 GiB` VRAM** text-only (`--no-vision`) or **`18.97 GiB` VRAM** with native vision enabled (`14.60` target + `1.74` DFlash-2 + `1.61` 50L vision tower + `1.02` state/workspace).
 
 ---
 
@@ -80,6 +80,7 @@ mengine update   # pull updates, rebuild, and delta-download changed shards only
 | **Blackwell 2D TMA & NVFP4** | Native warp-specialized 2D TMA W4A4 / 2-term W4A8 prefill (`16.4K tok/s`), register-resident activation quantization, and zero-spill BF16-MMA decode. |
 | **Demand-Paged 128K Context** | 39 SWA-2048 BF16 rings + 13 Global NoPE **unit-scale NVFP4 KV** layers (`3.74 KB/tok`) with CUDA VMM lazy backing (`--ctx auto`). |
 | **Prefix & Disk KV Cache** | Multi-branch linear prefix snapshots + opt-in persistent disk KV cache across restarts (`--kv-cache-dir`). |
+| **Native CUDA Vision** | Auto-loaded 50-layer MXFP8/NVFP4 ViT (`1.61 GiB` VRAM, ~38 ms for `640x480` on RTX 5090), Lanczos-3 preprocessing, vision-safe prefix caching, OpenAI `image_url`, Anthropic `image`, and CLI `--image` (`--no-vision` to disable). |
 | **OpenAI & Anthropic APIs** | Streaming SSE `/v1/chat/completions` and `/v1/messages` (Claude Code compatible), `reasoning_effort` (`xhigh`/`high`/`medium`/`low`/`off`), and ATEM tool calling. |
 | **Zero-Copy Native Abliteration** | Built-in GPU worker (`mengine-ablate`) + Oblique Ridge-LDA & Lagrangian NVFP4 baking (`tools/oblique_muse.py`, `tools/bake_oblique.py`). |
 
@@ -131,8 +132,9 @@ cmake --build --preset dev -j && ctest --preset dev --output-on-failure
   --dflash-dir /path/to/Muse-Glimmer-1.5-30B-NVFP4-Abliterated/dflash2 \
   --host 127.0.0.1 --port 8004 --ctx auto
 
-# Interactive CLI / single prompt
+# Interactive CLI / single prompt / vision
 mengine chat -p "Write a C++20 lock-free ring buffer" --reasoning-effort low --stats
+mengine chat --image screenshot.png -p "Describe this image" --stats
 
 # Prefill, decode, and DFlash-2 coding-chat benchmarks
 mengine bench -p 512,2048,4096 -n 256 --coding-chat

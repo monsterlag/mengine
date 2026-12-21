@@ -127,6 +127,10 @@ ModelConfig ModelConfig::load(const std::filesystem::path& model_dir) {
         cfg.eos_token_ids = {dims::kEosToken, dims::kEotToken};
     }
 
+    if (j.contains("vision_config") && j["vision_config"].is_object()) {
+        cfg.vision_use_ij_pos_encoding = j["vision_config"].value("use_ij_pos_encoding", true);
+    }
+
     return cfg;
 }
 

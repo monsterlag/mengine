@@ -3,6 +3,7 @@
 
 #include "mengine/engine.h"
 #include "serve/cli_common.h"
+#include "text/image_processor.h"
 
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
@@ -30,6 +31,7 @@ struct CliOptions {
     mengine::EngineOptions engine;
     std::string prompt;
     std::string system_prompt;
+    std::vector<std::filesystem::path> images;
     std::filesystem::path messages_path;
     bool interactive        = false;
     std::uint32_t max_new   = 2048;
@@ -60,6 +62,7 @@ std::string usage_text(const char* argv0) {
            " --model-dir PATH [--prompt TEXT | --messages FILE | --interactive] [options]\n"
            "\nRequest:\n"
            "  -p, --prompt TEXT         one user message (omit to start interactive chat)\n"
+           "  --image PATH              attach an image file (PNG/JPEG/WebP/BMP/GIF, repeatable)\n"
            "  --system TEXT             optional system prompt\n"
            "  --messages FILE           OpenAI-style messages JSON (array or {messages,tools})\n"
            "  -i, --interactive         interactive multi-turn chat REPL\n"
@@ -101,6 +104,8 @@ CliOptions parse_cli_options(int argc, char** argv) {
         }
         if (arg == "--prompt" || arg == "-p") {
             o.prompt = val("--prompt");
+        } else if (arg == "--image") {
+            o.images.emplace_back(val("--image"));
         } else if (arg == "--system") {
             o.system_prompt = val("--system");
         } else if (arg == "--messages") {
@@ -147,8 +152,11 @@ CliOptions parse_cli_options(int argc, char** argv) {
     }
 
     mengine::serve::validate_engine_options(o.engine);
-    if (o.prompt.empty() && o.messages_path.empty()) {
+    if (o.prompt.empty() && o.messages_path.empty() && o.images.empty()) {
         o.interactive = true;
+    }
+    if (!o.images.empty() && o.prompt.empty() && o.messages_path.empty() && !o.interactive) {
+        o.prompt = "Describe this image.";
     }
     if (!o.prompt.empty() && !o.messages_path.empty()) {
         throw std::invalid_argument("pass at most one of --prompt or --messages");
@@ -187,10 +195,30 @@ mengine::PromptInput load_messages_file(const std::filesystem::path& path) {
         if (m.contains("content") && m["content"].is_string()) {
             cm.content = m["content"].get<std::string>();
         } else if (m.contains("content") && m["content"].is_array()) {
+            bool has_img = false;
+            std::vector<mengine::MessagePart> parts;
             for (const auto& part : m["content"]) {
-                if (part.is_object() && part.value("type", "") == "text") {
-                    cm.content += part.value("text", "");
+                if (!part.is_object()) continue;
+                const std::string t = part.value("type", "");
+                if (t == "text" || t == "input_text") {
+                    parts.push_back(
+                        {mengine::MessagePart::Kind::Text, part.value("text", ""), {}});
+                } else if (t == "image_url" || t == "input_image" || t == "image") {
+                    has_img = true;
+                    std::string url;
+                    if (part.contains("image_url")) {
+                        const auto& iu = part["image_url"];
+                        url = iu.is_string() ? iu.get<std::string>() : iu.value("url", "");
+                    } else if (part.contains("url") && part["url"].is_string()) {
+                        url = part["url"].get<std::string>();
+                    }
+                    parts.push_back({mengine::MessagePart::Kind::ImageUrl, {}, std::move(url)});
                 }
+            }
+            if (has_img) {
+                cm.parts = std::move(parts);
+            } else {
+                for (const auto& p : parts) cm.content += p.text;
             }
         }
         if (m.contains("reasoning_content") && m["reasoning_content"].is_string()) {
@@ -349,6 +377,9 @@ void print_stats(const mengine::GenerationResult& result,
     if (mem.dflash_weight_bytes > 0) {
         print_metric("dflash-2 weights (vram)", fmt_gib(mem.dflash_weight_bytes));
     }
+    if (mem.vision_weight_bytes > 0) {
+        print_metric("vision weights (vram)", fmt_gib(mem.vision_weight_bytes));
+    }
     print_metric("state+kv (vram)", fmt_gib(mem.state_bytes));
     print_metric("workspace (vram)", fmt_gib(mem.workspace_bytes));
 }
@@ -384,10 +415,12 @@ int main(int argc, char** argv) {
         mengine::Engine engine(cli.engine);
         const auto load = engine.load_summary();
         const auto mem  = engine.memory_summary();
-        spdlog::info("loaded {} in {:.2f}s (target {:.2f} GiB + dflash {:.2f} GiB)",
-                     load.model_name, load.load_seconds,
-                     double(mem.target_weight_bytes) / double(1ULL << 30),
-                     double(mem.dflash_weight_bytes) / double(1ULL << 30));
+        spdlog::info(
+            "loaded {} in {:.2f}s (target {:.2f} GiB + dflash {:.2f} GiB + vision {:.2f} GiB)",
+            load.model_name, load.load_seconds,
+            double(mem.target_weight_bytes) / double(1ULL << 30),
+            double(mem.dflash_weight_bytes) / double(1ULL << 30),
+            double(mem.vision_weight_bytes) / double(1ULL << 30));
 
         if (!cli.interactive) {
             mengine::PromptInput input;
@@ -398,7 +431,20 @@ int main(int argc, char** argv) {
                     input.messages.push_back(
                         {.role = mengine::ChatRole::System, .content = cli.system_prompt});
                 }
-                input.messages.push_back({.role = mengine::ChatRole::User, .content = cli.prompt});
+                mengine::ChatMessage um{.role = mengine::ChatRole::User};
+                if (!cli.images.empty()) {
+                    for (const auto& img_path : cli.images) {
+                        um.parts.push_back({mengine::MessagePart::Kind::ImageUrl,
+                                            {},
+                                            mengine::text::load_image_file_as_data_uri(img_path)});
+                    }
+                    if (!cli.prompt.empty()) {
+                        um.parts.push_back({mengine::MessagePart::Kind::Text, cli.prompt, {}});
+                    }
+                } else {
+                    um.content = cli.prompt;
+                }
+                input.messages.push_back(std::move(um));
             }
             if (cli.enable_thinking) input.options.enable_thinking = cli.enable_thinking;
             if (cli.reasoning_effort) input.options.reasoning_effort = cli.reasoning_effort;

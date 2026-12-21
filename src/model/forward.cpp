@@ -30,6 +30,20 @@ void forward_target(const ModelWeights& w, ModelState& state, ModelWorkspace& ws
     kernels::nvfp4_embed_gather(w.embed_tokens, tokens, T, /*apply_weightless_rmsnorm=*/true,
                                 w.config.rms_norm_eps, ws.residual, stream);
 
+    // 1b. Inject pre-encoded multimodal image embeddings (already post-perception_emb_norm).
+    for (const auto& span : opts.image_embeds) {
+        if (span.count > 0 && span.embeds_dev != nullptr) {
+            if (span.chunk_offset < 0 || span.chunk_offset + span.count > T) {
+                throw std::invalid_argument("forward_target: image_embeds span out of chunk bounds");
+            }
+            CUDA_CHECK(cudaMemcpyAsync(
+                ws.residual + static_cast<std::size_t>(span.chunk_offset) * dims::kHidden,
+                span.embeds_dev,
+                static_cast<std::size_t>(span.count) * dims::kHidden * sizeof(__nv_bfloat16),
+                cudaMemcpyDeviceToDevice, stream));
+        }
+    }
+
     // 2. Initial layer-0 pre-attention RMSNorm (centered weight already folded with +1.0f).
     kernels::rmsnorm_bf16(ws.residual, w.layers[0].input_layernorm_f32, T, w.config.rms_norm_eps,
                           ws.norm_out, stream);

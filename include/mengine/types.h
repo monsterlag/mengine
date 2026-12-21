@@ -82,6 +82,7 @@ struct EngineOptions {
     SpeculativeOptions speculative;
     bool use_cuda_graph      = true;
     bool use_w4a4_mlp        = true; // native Blackwell W4A4 FP4 MMA for prefill MLPs when sm>=100
+    bool enable_vision       = true; // auto-load native vision encoder when vision weights exist
     int read_threads         = 8;    // parallel safetensors loader threads
     std::uint32_t snapshots  = 6;
     // Optional directory for disk-backed persistent KV prefix cache (empty = disabled).
@@ -339,6 +340,8 @@ private:
 struct PromptSummary {
     bool starts_in_reasoning    = false;
     std::uint32_t prompt_tokens = 0;
+    std::uint32_t image_count   = 0;
+    std::uint32_t image_tokens  = 0;
 };
 
 struct PromptPreparationStats {
@@ -471,6 +474,7 @@ struct MemorySummary {
     std::size_t device_free_at_start = 0;
     std::size_t target_weight_bytes  = 0;
     std::size_t dflash_weight_bytes  = 0;
+    std::size_t vision_weight_bytes  = 0;
     std::size_t state_bytes          = 0;
     std::size_t workspace_bytes      = 0;
     std::size_t host_pinned_bytes    = 0;

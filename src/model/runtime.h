@@ -7,6 +7,7 @@
 #include "model/dflash_weights.h"
 #include "model/forward.h"
 #include "model/state.h"
+#include "model/vision_encoder.h"
 #include "model/weights.h"
 #include "model/workspace.h"
 
@@ -28,7 +29,14 @@ struct RuntimeOptions {
     std::int32_t prefill_chunk = 4096;
     KvCacheStorage kv_cache    = KvCacheStorage::NVFP4;
     bool use_w4a4_mlp          = true;
+    bool enable_vision         = true;
     int read_threads           = 8;
+};
+
+struct PrefillImageEmbed {
+    std::int32_t token_offset       = 0; // offset relative to the `tokens` span passed to prefill()
+    std::int32_t num_tokens         = 0;
+    const __nv_bfloat16* embeds_dev = nullptr; // [num_tokens, 6656] BF16 on device
 };
 
 struct PrefillStats {
@@ -57,8 +65,9 @@ public:
     // `tokens.size()`. Also updates DFlash-2 context KV rings when DFlash-2 is loaded.
     // Returns false if cancelled by `on_progress`.
     bool prefill(std::span<const std::int32_t> tokens, PrefillStats* stats = nullptr,
-                 const PrefillProgressFn& on_progress = {},
-                 const ReadCaptureHook* read_capture  = nullptr);
+                 const PrefillProgressFn& on_progress                 = {},
+                 const ReadCaptureHook* read_capture                  = nullptr,
+                 std::span<const PrefillImageEmbed> image_embeds      = {});
 
     // Advances position after StepRunner commits `count` licensed tokens.
     void commit_tokens(std::int32_t count) noexcept { position_ += count; }
@@ -90,6 +99,9 @@ public:
     [[nodiscard]] const ModelWeights& weights() const noexcept { return weights_; }
     [[nodiscard]] const DflashWeights* dflash_weights() const noexcept { return dflash_.get(); }
     [[nodiscard]] bool has_dflash() const noexcept { return dflash_ != nullptr; }
+    [[nodiscard]] VisionEncoder* vision_encoder() noexcept { return vision_.get(); }
+    [[nodiscard]] const VisionEncoder* vision_encoder() const noexcept { return vision_.get(); }
+    [[nodiscard]] bool has_vision() const noexcept { return vision_ != nullptr; }
     [[nodiscard]] ModelState& state() noexcept { return *state_; }
     [[nodiscard]] const ModelState& state() const noexcept { return *state_; }
     [[nodiscard]] ModelWorkspace& workspace() noexcept { return *workspace_; }
@@ -105,6 +117,7 @@ private:
     std::size_t free_at_start_ = 0;
     ModelWeights weights_;
     std::unique_ptr<DflashWeights> dflash_;
+    std::unique_ptr<VisionEncoder> vision_;
     std::unique_ptr<ModelState> state_;
     std::unique_ptr<ModelWorkspace> workspace_;
     AblationHooks ablation_;

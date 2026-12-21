@@ -12,3 +12,8 @@ add_executable(test_text test_text.cpp)
 target_link_libraries(test_text PRIVATE mengine_text mengine_core)
 target_include_directories(test_text PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/include)
 add_test(NAME test_text COMMAND test_text)
+
+add_executable(test_vision test_vision.cpp)
+target_link_libraries(test_vision PRIVATE mengine_model mengine_text mengine_core)
+target_include_directories(test_vision PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/include)
+add_test(NAME test_vision COMMAND test_vision)

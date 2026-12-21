@@ -63,10 +63,40 @@ inline constexpr int32_t kEosToken     = 200001; // <|end_of_text|>
 inline constexpr int32_t kEomToken     = 200007; // <|eom|>
 inline constexpr int32_t kEotToken     = 200008; // <|eot|>
 inline constexpr int32_t kPadToken     = 200018; // <|finetune_right_pad|>
-inline constexpr int32_t kStartToken   = 200022; // <|start|>
-inline constexpr int32_t kMessageToken = 200023; // <|message|>
-inline constexpr int32_t kImageToken   = 200092; // <|patch|>
-inline constexpr int32_t kVideoToken   = 200091; // <|video|>
+inline constexpr int32_t kStartToken      = 200022; // <|start|>
+inline constexpr int32_t kMessageToken    = 200023; // <|message|>
+inline constexpr int32_t kImageStartToken = 200080; // <|image_start|>
+inline constexpr int32_t kImageEndToken   = 200081; // <|image_end|>
+inline constexpr int32_t kVideoToken      = 200091; // <|video|>
+inline constexpr int32_t kImageToken      = 200092; // <|patch|>
+
+// -------------------------------------------------------------------------- Vision Tower
+// Verified against meta-models/Muse-Glimmer-1.5-30B-NVFP4/config.json, processor_config.json,
+// and huggingface/transformers#52262 (use_ij_pos_encoding=true).
+inline constexpr int32_t kVisionHidden        = 1536; // 16 * 96
+inline constexpr int32_t kVisionInter         = 8960;
+inline constexpr int32_t kVisionLayers        = 50;
+inline constexpr int32_t kVisionHeads         = 16;
+inline constexpr int32_t kVisionHeadDim       = 96;
+inline constexpr int32_t kVisionQkvDim        = 3 * kVisionHidden; // 4608
+inline constexpr int32_t kVisionPatchSize     = 14;
+inline constexpr int32_t kVisionTemporalPatch = 2;
+inline constexpr int32_t kVisionPatchDim      = kVisionTemporalPatch * 3 * kVisionPatchSize * kVisionPatchSize; // 1176
+inline constexpr int32_t kVisionPosGrid       = 32;
+inline constexpr int32_t kVisionPosTable      = kVisionPosGrid * kVisionPosGrid; // 1024
+inline constexpr int32_t kVisionWindowPatches = 32; // window_size = 32 * 14 = 448
+inline constexpr int32_t kVisionMergeSize     = 2;
+inline constexpr int32_t kVisionMergeUnit     = kVisionMergeSize * kVisionMergeSize; // 4
+inline constexpr int32_t kVisionOutHidden     = kVisionHidden * kVisionMergeUnit;    // 6144
+inline constexpr int32_t kVisionAdapterHidden = 4096;
+inline constexpr int32_t kVisionMaxTokens     = 4096; // max merged visual tokens per image
+inline constexpr float kVisionLayerNormEps    = 1e-5f;
+inline constexpr float kVisionRopeTheta       = 10000.0f;
+
+// 50 layers: full_attention on layers {3, 7, 11, ..., 47, 49}; window_attention on all others.
+constexpr bool is_vision_full_layer(int32_t layer) noexcept {
+    return (((layer + 1) % 4) == 0) || (layer == kVisionLayers - 1);
+}
 
 // Decode/verify step widths captured as CUDA graphs (anchor + up to 15 drafts = 16 tokens).
 inline constexpr int32_t kMaxStepTokens = 16;

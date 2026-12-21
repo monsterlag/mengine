@@ -65,6 +65,13 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& opts)
             DflashWeights::load(options_.dflash_dir, device_, options_.read_threads));
     }
 
+    // 2b. Auto-load optional Muse Glimmer 1.5 native vision encoder.
+    if (options_.enable_vision) {
+        vision_ = VisionEncoder::try_load(options_.model_dir, device_,
+                                          weights_.config.vision_use_ij_pos_encoding,
+                                          options_.read_threads);
+    }
+
     // 3. Determine context capacity (auto-size from remaining free VRAM if 0).
     CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
     std::int32_t ctx = options_.max_context;
@@ -90,11 +97,11 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& opts)
     workspace_               = std::make_unique<ModelWorkspace>(wopts);
 
     spdlog::info(
-        "mengine runtime ready on {} (sm_{}): max_ctx={} kv={} dflash={} state={:.2f}GiB "
+        "mengine runtime ready on {} (sm_{}): max_ctx={} kv={} dflash={} vision={} state={:.2f}GiB "
         "(mapped={:.2f}GiB) ws={:.2f}GiB",
         device_.props.name, device_.compute_capability(), state_->capacity(),
         kv_cache_storage_name(options_.kv_cache), has_dflash() ? "on" : "off",
-        double(state_->bytes()) / double(1ULL << 30),
+        has_vision() ? "on" : "off", double(state_->bytes()) / double(1ULL << 30),
         double(state_->mapped_bytes()) / double(1ULL << 30),
         double(workspace_->bytes()) / double(1ULL << 30));
 }
@@ -115,7 +122,8 @@ void ModelRuntime::set_position(std::int32_t pos) {
 
 bool ModelRuntime::prefill(std::span<const std::int32_t> tokens, PrefillStats* stats,
                            const PrefillProgressFn& on_progress,
-                           const ReadCaptureHook* read_capture) {
+                           const ReadCaptureHook* read_capture,
+                           std::span<const PrefillImageEmbed> image_embeds) {
     device_.bind_to_current_thread();
     const auto t0           = std::chrono::steady_clock::now();
     const std::int32_t total = static_cast<std::int32_t>(tokens.size());
@@ -177,6 +185,23 @@ bool ModelRuntime::prefill(std::span<const std::int32_t> tokens, PrefillStats* s
             cap_ptr = &chunk_cap;
         }
         fopts.read_capture        = cap_ptr;
+
+        std::vector<ImageEmbedSpan> chunk_images;
+        if (!image_embeds.empty()) {
+            for (const auto& img : image_embeds) {
+                const std::int32_t ov_lo = std::max(offset, img.token_offset);
+                const std::int32_t ov_hi = std::min(offset + n, img.token_offset + img.num_tokens);
+                if (ov_lo < ov_hi) {
+                    const std::int32_t src_off = ov_lo - img.token_offset;
+                    chunk_images.push_back(ImageEmbedSpan{
+                        ov_lo - offset,
+                        ov_hi - ov_lo,
+                        img.embeds_dev + static_cast<std::size_t>(src_off) * dims::kHidden,
+                    });
+                }
+            }
+        }
+        fopts.image_embeds = chunk_images;
 
         forward_target(weights_, *state_, *workspace_, workspace_->token_ids, fopts,
                        device_.stream);

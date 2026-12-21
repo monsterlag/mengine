@@ -16,6 +16,7 @@
 
 #include <array>
 #include <cstdint>
+#include <span>
 
 namespace mengine::model {
 
@@ -54,6 +55,15 @@ struct DflashCtxOverlap {
     const ConcurrentStream* concurrent = nullptr;
 };
 
+// Optional pre-encoded vision embedding slice overwritten into ws.residual [T, 6656]
+// after text embedding lookup and BEFORE layer-0 input_layernorm.
+// Embeddings must already be post-perception_emb_norm (matching embed_norm).
+struct ImageEmbedSpan {
+    std::int32_t chunk_offset        = 0;
+    std::int32_t count               = 0;
+    const __nv_bfloat16* embeds_dev  = nullptr; // [count, 6656] BF16 on device
+};
+
 struct TargetForwardOptions {
     std::int32_t T              = 0;
     std::int32_t pos0_host      = 0;
@@ -76,6 +86,8 @@ struct TargetForwardOptions {
     const std::int32_t* rope_positions_dev = nullptr;
     const std::uint16_t* tree_mask_dev     = nullptr;
     const std::int8_t* tree_depth_dev      = nullptr;
+    // Optional pre-encoded multimodal image embeddings for this prefill chunk.
+    std::span<const ImageEmbedSpan> image_embeds{};
 };
 
 // Executes full 52-layer Muse Glimmer 1.5 forward pass on `tokens` [T] (device pointer).

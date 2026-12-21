@@ -2,6 +2,7 @@ add_library(mengine_model STATIC
   config.cpp
   weights.cpp
   dflash_weights.cpp
+  vision_encoder.cpp
   state.cpp
   workspace.cpp
   forward.cpp

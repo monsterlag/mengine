@@ -150,6 +150,10 @@ bool parse_engine_flag(std::string_view arg, const RequireValue& value, EngineOp
         options.use_w4a4_mlp = false;
         return true;
     }
+    if (arg == "--no-vision") {
+        options.enable_vision = false;
+        return true;
+    }
     if (arg == "--read-threads") {
         options.read_threads = parse_nonnegative_int(value("--read-threads"), "--read-threads");
         return true;
@@ -233,6 +237,7 @@ std::string engine_flags_usage() {
            "  --max-dflash-drafts N   Cap DFlash-2 drafts per round (1..15, 0=15)\n"
            "  --no-cuda-graph         Disable CUDA graph capture for decode/verify\n"
            "  --no-w4a4-mlp           Use W4A16 instead of W4A4 FP4 MMA for Blackwell MLP prefill\n"
+           "  --no-vision             Disable native vision encoder (saves ~1.6 GiB VRAM)\n"
            "  --kv-cache-dir PATH     Optional persistent disk KV prefix cache directory\n"
            "  --kv-cache-max-gib F    Max disk KV cache size in GiB (default 8)\n"
            "  --snapshots N           Pinned linear prefix snapshot slots (default 6)\n"

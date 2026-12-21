@@ -265,6 +265,7 @@ public:
         ropts.prefill_chunk = static_cast<std::int32_t>(options_.prefill_chunk);
         ropts.kv_cache      = options_.kv_cache;
         ropts.use_w4a4_mlp  = options_.use_w4a4_mlp;
+        ropts.enable_vision = options_.enable_vision;
         ropts.read_threads  = options_.read_threads;
 
         runtime_ = std::make_unique<model::ModelRuntime>(ropts);
@@ -316,10 +317,16 @@ public:
         load_summary_.bytes_read           = runtime_->weights().metrics.bytes_read +
                                              (runtime_->dflash_weights()
                                                   ? runtime_->dflash_weights()->metrics.bytes_read
+                                                  : 0) +
+                                             (runtime_->vision_encoder()
+                                                  ? runtime_->vision_encoder()->metrics().bytes_read
                                                   : 0);
         load_summary_.host_to_device_bytes = runtime_->weights().metrics.h2d_bytes +
                                              (runtime_->dflash_weights()
                                                   ? runtime_->dflash_weights()->metrics.h2d_bytes
+                                                  : 0) +
+                                             (runtime_->vision_encoder()
+                                                  ? runtime_->vision_encoder()->metrics().h2d_bytes
                                                   : 0);
 
         available_.store(true, std::memory_order_release);
@@ -349,6 +356,7 @@ public:
     text::PromptLookup prompt_lookup_;
     std::vector<TokenId> force_user_tokens_;
     std::vector<TokenId> live_seq_;
+    std::vector<TokenId> live_key_seq_;
 
     LoadSummary load_summary_;
     std::atomic<bool> available_{false};
@@ -429,11 +437,18 @@ public:
     GenerationResult execute_request(QueuedRequest& req) {
         const auto req_t0 = Clock::now();
         const auto& ptoks = req.prompt.token_ids;
+        const auto& pkeys =
+            (req.prompt.cache_key_ids.size() == ptoks.size()) ? req.prompt.cache_key_ids : ptoks;
         const std::int32_t prompt_len = static_cast<std::int32_t>(ptoks.size());
         const std::int32_t max_ctx    = runtime_->max_context();
 
         if (prompt_len <= 0) {
             throw RequestError(RequestErrorKind::InvalidRequest, "prompt is empty");
+        }
+        if (!req.prompt.image_spans.empty() && !runtime_->has_vision()) {
+            throw RequestError(RequestErrorKind::InvalidRequest,
+                               "vision encoder is disabled or unavailable in this checkpoint "
+                               "(restart without --no-vision)");
         }
         if (prompt_len >= max_ctx) {
             throw RequestError(RequestErrorKind::ContextLengthExceeded,
@@ -445,16 +460,23 @@ public:
             req.prompt.allow_prefix_reuse && req.options.execution.allow_prefix_reuse;
 
         // 1. Prefix reuse: live zero-copy rewind -> linear pinned snapshots -> parked branches -> disk cache.
+        // Uses vision-safe `pkeys` / `live_key_seq_` so distinct images of identical size never collide.
         std::int32_t reused = 0;
         bool restored_any   = false;
         if (allow_reuse && prompt_len > 1) {
-            const std::size_t live_lcp = engine::common_prefix(live_seq_, ptoks);
-            const std::int32_t live_target =
+            const std::size_t live_lcp = engine::common_prefix(live_key_seq_, pkeys);
+            std::int32_t live_target =
                 static_cast<std::int32_t>(std::min<std::size_t>(live_lcp, std::size_t(prompt_len - 1)));
+            for (const auto& sp : req.prompt.image_spans) {
+                if (live_target > sp.token_offset && live_target < sp.token_offset + sp.num_tokens) {
+                    live_target = sp.token_offset;
+                    break;
+                }
+            }
 
             // Check parked branches & disk cache to see if any beats live reuse.
-            auto ram_match  = sessions_->find_best_branch(ptoks);
-            auto disk_match = sessions_->find_best_disk(ptoks);
+            auto ram_match  = sessions_->find_best_branch(pkeys);
+            auto disk_match = sessions_->find_best_disk(pkeys);
             const std::int32_t ram_pos  = ram_match ? ram_match->position : 0;
             const std::int32_t disk_pos = disk_match ? disk_match->position : 0;
 
@@ -469,7 +491,7 @@ public:
             } else {
                 // Park live conversation before diverging if it was non-trivial.
                 if (runtime_->position() >= 256 && live_lcp < std::size_t(runtime_->position()) / 2) {
-                    sessions_->park_branch(*runtime_, live_seq_,
+                    sessions_->park_branch(*runtime_, live_key_seq_,
                                            ram_match ? ram_match->id : 0);
                 }
                 if (ram_pos > 0 && ram_pos >= disk_pos) {
@@ -490,6 +512,7 @@ public:
             sessions_->clear();
         }
         live_seq_.assign(ptoks.begin(), ptoks.begin() + reused);
+        live_key_seq_.assign(pkeys.begin(), pkeys.begin() + reused);
 
         HandleSink sink(*req.handle);
         const bool streaming = (req.handle->consumer_mode == OutputConsumerMode::Streaming);
@@ -497,7 +520,43 @@ public:
             sink.start(GenerationStart{req.prompt.summary, static_cast<std::uint32_t>(reused)});
         }
 
-        // 2. Prefill the uncached prompt suffix.
+        // 2a. Encode any uncached images overlapping [reused, prompt_len) through the vision tower.
+        DeviceBuffer img_embed_buf;
+        std::vector<model::PrefillImageEmbed> prefill_images;
+        if (!req.prompt.image_spans.empty()) {
+            std::size_t encode_tokens = 0;
+            for (const auto& sp : req.prompt.image_spans) {
+                if (sp.token_offset + sp.num_tokens > reused) {
+                    encode_tokens += static_cast<std::size_t>(sp.num_tokens);
+                }
+            }
+            if (encode_tokens > 0) {
+                img_embed_buf =
+                    DeviceBuffer(encode_tokens * dims::kHidden * sizeof(__nv_bfloat16));
+                auto* dst_base     = static_cast<__nv_bfloat16*>(img_embed_buf.p);
+                std::size_t cursor = 0;
+                for (const auto& sp : req.prompt.image_spans) {
+                    if (sp.token_offset + sp.num_tokens <= reused) continue;
+                    __nv_bfloat16* slot = dst_base + cursor * dims::kHidden;
+                    runtime_->vision_encoder()->encode_image(
+                        sp.image.patches_bf16.data(), sp.image.grid_h, sp.image.grid_w, slot,
+                        runtime_->device().stream, sp.image.content_hash);
+                    const std::int32_t rel_off = sp.token_offset - reused;
+                    if (rel_off >= 0) {
+                        prefill_images.push_back(
+                            model::PrefillImageEmbed{rel_off, sp.num_tokens, slot});
+                    } else {
+                        const std::int32_t skip = -rel_off;
+                        prefill_images.push_back(model::PrefillImageEmbed{
+                            0, sp.num_tokens - skip,
+                            slot + static_cast<std::size_t>(skip) * dims::kHidden});
+                    }
+                    cursor += static_cast<std::size_t>(sp.num_tokens);
+                }
+            }
+        }
+
+        // 2b. Prefill the uncached prompt suffix.
         const auto prefill_span =
             std::span<const TokenId>(ptoks.data() + reused, std::size_t(prompt_len - reused));
         model::PrefillStats pstats{};
@@ -517,17 +576,19 @@ public:
             return true;
         };
 
-        const bool prefill_ok = runtime_->prefill(prefill_span, &pstats, on_progress);
+        const bool prefill_ok =
+            runtime_->prefill(prefill_span, &pstats, on_progress, nullptr, prefill_images);
         if (!prefill_ok) {
             throw RequestError(RequestErrorKind::Cancelled, "request cancelled during prefill");
         }
         live_seq_.assign(ptoks.begin(), ptoks.end());
+        live_key_seq_.assign(pkeys.begin(), pkeys.end());
 
         // Snapshot at end of prompt for fast retry/branch reuse + optional disk cache.
         if (prompt_len >= 256) {
             sessions_->take(*runtime_);
             if (sessions_->disk_cache_enabled() && prompt_len >= 1024) {
-                sessions_->save_disk_branch(*runtime_, live_seq_);
+                sessions_->save_disk_branch(*runtime_, live_key_seq_);
             }
         }
 
@@ -555,6 +616,7 @@ public:
         TokenId anchor = first.licensed[0];
         generated.push_back(anchor);
         live_seq_.push_back(anchor);
+        live_key_seq_.push_back(anchor);
 
         bool stopped       = out_sess.push_token(anchor);
         FinishReason finish_fallback = FinishReason::OutputLimit;
@@ -603,6 +665,8 @@ public:
                 inject.insert(inject.end(), force_user_tokens_.begin(), force_user_tokens_.end());
                 runtime_->prefill(inject);
                 live_seq_.insert(live_seq_.end(), force_user_tokens_.begin(), force_user_tokens_.end());
+                live_key_seq_.insert(live_key_seq_.end(), force_user_tokens_.begin(),
+                                     force_user_tokens_.end());
                 out_sess.force_enter_user_content();
                 think_stats.injected_tokens = static_cast<std::uint32_t>(force_user_tokens_.size());
 
@@ -612,6 +676,7 @@ public:
                 anchor = next_first.licensed[0];
                 generated.push_back(anchor);
                 live_seq_.push_back(anchor);
+                live_key_seq_.push_back(anchor);
                 stopped = out_sess.push_token(anchor);
                 dflash_drafts.assign(next_first.dflash_drafts,
                                      next_first.dflash_drafts + next_first.dflash_count);
@@ -718,6 +783,7 @@ public:
                 const TokenId tok = step_res.licensed[j];
                 generated.push_back(tok);
                 live_seq_.push_back(tok);
+                live_key_seq_.push_back(tok);
                 if (out_sess.push_token(tok)) {
                     stopped = true;
                     break;
@@ -908,6 +974,9 @@ MemorySummary Engine::memory_summary() const {
     ms.target_weight_bytes  = impl_->runtime_->weights().metrics.device_bytes;
     ms.dflash_weight_bytes  = impl_->runtime_->dflash_weights()
                                   ? impl_->runtime_->dflash_weights()->metrics.device_bytes
+                                  : 0;
+    ms.vision_weight_bytes  = impl_->runtime_->vision_encoder()
+                                  ? impl_->runtime_->vision_encoder()->weight_bytes()
                                   : 0;
     ms.state_bytes          = impl_->runtime_->state().mapped_bytes();
     ms.workspace_bytes      = impl_->runtime_->workspace().bytes();

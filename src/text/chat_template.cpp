@@ -94,8 +94,7 @@ TemplateOutput ChatTemplate::render(const PromptInput& input,
                 if (p.kind == MessagePart::Kind::Text) {
                     parts.push_back({{"type", "text"}, {"text", p.text}});
                 } else if (p.kind == MessagePart::Kind::ImageUrl) {
-                    throw RequestError(RequestErrorKind::InvalidRequest,
-                                       "Image inputs are not enabled in mengine text v1 yet");
+                    parts.push_back({{"type", "image"}});
                 }
             }
             jm["content"] = std::move(parts);

@@ -54,9 +54,9 @@ int main(int argc, char** argv) {
         constexpr double kGiB = double(1ULL << 30);
         spdlog::info(
             "engine ready: {} ({:.2f}s), VRAM {:.2f} GiB target + {:.2f} GiB dflash + {:.2f} GiB "
-            "state/ws, max_ctx={}, kv={}",
+            "vision + {:.2f} GiB state/ws, max_ctx={}, kv={}",
             load.model_name, load.load_seconds, double(mem.target_weight_bytes) / kGiB,
-            double(mem.dflash_weight_bytes) / kGiB,
+            double(mem.dflash_weight_bytes) / kGiB, double(mem.vision_weight_bytes) / kGiB,
             double(mem.state_bytes + mem.workspace_bytes) / kGiB, mem.max_context,
             mengine::kv_cache_storage_name(mem.kv_cache));
 

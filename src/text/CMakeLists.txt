@@ -15,6 +15,7 @@ add_library(mengine_text STATIC
   tool_call_parser.cpp
   output_session.cpp
   prompt_lookup.cpp
+  image_processor.cpp
   frontend.cpp
 )
 mengine_internal_includes(mengine_text)

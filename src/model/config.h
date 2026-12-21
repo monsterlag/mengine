@@ -33,6 +33,7 @@ struct ModelConfig {
     std::int32_t pad_token_id            = dims::kPadToken;
     std::vector<std::int32_t> eos_token_ids{dims::kEosToken, dims::kEotToken};
     ModelSamplingDefaults sampling_defaults = kMuseGlimmerSamplingDefaults;
+    bool vision_use_ij_pos_encoding         = true;
 
     static ModelConfig load(const std::filesystem::path& model_dir);
 };
