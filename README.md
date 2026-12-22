@@ -125,7 +125,7 @@ cmake --build --preset dev -j && ctest --preset dev --output-on-failure
 <details>
 <summary><strong>Native Windows Build (MSVC + CUDA, no WSL/Docker)</strong></summary>
 
-Requires Windows 11 (x86_64), Python 3.10+, and Visual Studio 2022 Build Tools with the "Desktop development with C++" workload. The setup script installs a private CUDA 13.4 toolkit (the pinned versions from `runtime-manifest.json`), CMake and Ninja into `.toolchain\` — nothing system-wide. WebP input images are unsupported on Windows (the vision loader's `libwebp.so` dlopen degrades gracefully); PNG/JPEG/BMP/GIF/TGA work as on Linux.
+Requires Windows 11 (x86_64), Python 3.10+, and Visual Studio 2022 Build Tools with the "Desktop development with C++" workload. The setup script installs a private CUDA 13.4 toolkit (the pinned versions from `runtime-manifest.json`), CMake and Ninja into `.toolchain\` — nothing system-wide. PNG/JPEG/BMP/GIF/TGA work out of the box (WebP requires `libwebp.dll` on `PATH`).
 
 ```bat
 rem Once: private toolchain in .toolchain\ + cuBLAS import libraries
