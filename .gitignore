@@ -2,6 +2,7 @@ build/
 build-*/
 models/
 .cuda-toolkit/
+.toolchain/
 .tools/
 .run/
 .cache/

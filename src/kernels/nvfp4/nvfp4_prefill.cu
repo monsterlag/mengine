@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <cstring>
 #include <stdexcept>
+#include <type_traits>
 
 namespace mengine::kernels {
 
@@ -912,6 +913,43 @@ __global__ __launch_bounds__(256, 2) void nvfp4_mma_gemm_m128_blackwell_kernel(
 #endif
 }
 
+// Windows/MSVC port: nvcc copies every kernel signature into the generated
+// .cudafe1.stub.c host wrapper, and MSVC rejects by-value formal parameters
+// whose alignment exceeds 64 bytes (error C2719). This carrier keeps the
+// descriptor bundle T itself alignas(128) on host and device while presenting
+// alignas(64) to MSVC's host pass only: no C2719, and no downgrade of T or of
+// its device-side .param .align 128 ABI. Pattern proven by the
+// ninfer-5090-windows Windows port (src/ops/common/cuda/tma_param.cuh).
+// Passing by value is load-bearing: a device-buffer pointer workaround breaks
+// CUDA Graph capture, because replayed memcpy nodes read dead stack frames.
+template <class T>
+struct
+#if defined(__CUDA_ARCH__) || !defined(_MSC_VER)
+    alignas(128)
+#else
+    alignas(64)
+#endif
+    TmaKernelParam {
+    static_assert(std::is_trivially_copyable_v<T>,
+                  "TmaKernelParam requires a trivially copyable descriptor type");
+    static_assert(sizeof(T) % 128 == 0,
+                  "TmaKernelParam requires size divisible by 128 bytes");
+    static_assert(alignof(T) == 128,
+                  "TmaKernelParam requires 128-byte alignment on the carried type");
+
+    std::uint8_t bytes[sizeof(T)];
+
+    __host__ static TmaKernelParam pack(const T& value) noexcept {
+        TmaKernelParam param{};
+        std::memcpy(param.bytes, &value, sizeof(T));
+        return param;
+    }
+
+    __device__ __forceinline__ const T& get() const noexcept {
+        return *reinterpret_cast<const T*>(bytes);
+    }
+};
+
 // ------------------------------------------------------------------ Blackwell 2D TMA Warp-Specialized W4A4 (TM=256, TN=128, Stages=3)
 // Hits 1,315 TFLOPS on gate_up and 1,512 TFLOPS on down_proj on RTX 5090 (sm_120a) with zero
 // weight repacking: row-major [T, K/16] / [N, K/16] scales load 2 K-tiles (16 B) per even step.
@@ -1016,7 +1054,8 @@ struct alignas(1024) Nvfp4TmaSmem<BM, BN, Stages, true> {
 
 template <int BM, int BN, int Stages, Nvfp4OutMode Mode, bool TwoTerm = false>
 __global__ __launch_bounds__(384, 1) void nvfp4_w4a4_tma_ws_kernel(
-    const __grid_constant__ Nvfp4TmaDescs desc, const float* __restrict__ a_s2, float w_scale2,
+    const __grid_constant__ TmaKernelParam<Nvfp4TmaDescs> desc,
+    const float* __restrict__ a_s2, float w_scale2,
     std::int32_t T, std::int32_t N, std::int32_t K, OutputTargets out) {
 #if MENGINE_HAS_DEVICE_NVFP4
     extern __shared__ __align__(1024) unsigned char sraw[];
@@ -1062,19 +1101,19 @@ __global__ __launch_bounds__(384, 1) void nvfp4_w4a4_tma_ws_kernel(
                 tma_mbar_wait(&sm.empty[st], eph);
                 const bool lsc = (kt & 1) == 0;
                 tma_mbar_tx(&sm.full[st], lsc ? (kCBytes + kSBytes) : kCBytes);
-                tma_load_2d(sm.sc.t.a_c[st], &desc.a_c, kt * 64, m0, &sm.full[st]);
+                tma_load_2d(sm.sc.t.a_c[st], &desc.get().a_c, kt * 64, m0, &sm.full[st]);
                 if constexpr (TwoTerm) {
-                    tma_load_2d(sm.sc.t.a_c_lo[st], &desc.a_c_lo, kt * 64, m0, &sm.full[st]);
+                    tma_load_2d(sm.sc.t.a_c_lo[st], &desc.get().a_c_lo, kt * 64, m0, &sm.full[st]);
                 }
-                tma_load_2d(sm.sc.t.b_c[st], &desc.b_c, kt * 64, n0, &sm.full[st]);
+                tma_load_2d(sm.sc.t.b_c[st], &desc.get().b_c, kt * 64, n0, &sm.full[st]);
                 if (lsc) {
                     const int sbuf = (kt >> 1) & 1;
-                    tma_load_2d(sm.sc.t.a_s[sbuf], &desc.a_s, (kt >> 1) * 16, m0, &sm.full[st]);
+                    tma_load_2d(sm.sc.t.a_s[sbuf], &desc.get().a_s, (kt >> 1) * 16, m0, &sm.full[st]);
                     if constexpr (TwoTerm) {
-                        tma_load_2d(sm.sc.t.a_s_lo[sbuf], &desc.a_s_lo, (kt >> 1) * 16, m0,
+                        tma_load_2d(sm.sc.t.a_s_lo[sbuf], &desc.get().a_s_lo, (kt >> 1) * 16, m0,
                                     &sm.full[st]);
                     }
-                    tma_load_2d(sm.sc.t.b_s[sbuf], &desc.b_s, (kt >> 1) * 16, n0, &sm.full[st]);
+                    tma_load_2d(sm.sc.t.b_s[sbuf], &desc.get().b_s, (kt >> 1) * 16, n0, &sm.full[st]);
                 }
             }
         }
@@ -1277,7 +1316,7 @@ static inline void launch_tma_w4a4(const Nvfp4ActScratch& sc, const Nvfp4Matrix&
     }
     nvfp4_w4a4_tma_ws_kernel<BM, BN, Stages, Mode, TwoTerm>
         <<<dim3(unsigned(n_tiles), unsigned(m_tiles)), dim3(384), kSmem, stream>>>(
-            d, sc.scale2, w.scale2, T, w.N, w.K, out);
+            TmaKernelParam<Nvfp4TmaDescs>::pack(d), sc.scale2, w.scale2, T, w.N, w.K, out);
 }
 
 // Register-resident 1-pass quantizer for K == 6656 (416 threads = 13 warps, 1 NVFP4 block/thread):

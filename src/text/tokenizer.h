@@ -10,6 +10,7 @@
 #include "mengine/types.h"
 #include "text/byte_span.h"
 
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <functional>

@@ -123,6 +123,27 @@ cmake --build --preset dev -j && ctest --preset dev --output-on-failure
 </details>
 
 <details>
+<summary><strong>Native Windows Build (MSVC + CUDA, no WSL/Docker)</strong></summary>
+
+Requires Windows 11 (x86_64), Python 3.10+, and Visual Studio 2022 Build Tools with the "Desktop development with C++" workload. The setup script installs a private CUDA 13.4 toolkit (the pinned versions from `runtime-manifest.json`), CMake and Ninja into `.toolchain\` — nothing system-wide. WebP input images are unsupported on Windows (the vision loader's `libwebp.so` dlopen degrades gracefully); PNG/JPEG/BMP/GIF/TGA work as on Linux.
+
+```bat
+rem Once: private toolchain in .toolchain\ + cuBLAS import libraries
+powershell -ExecutionPolicy Bypass -File scripts\windows\setup-toolchain.ps1
+
+rem Build (auto-detects the GPU via nvidia-smi; pass 86, 89 or 120a to override)
+scripts\windows\build.bat
+```
+
+Output: `build\apps\mengine-serve.exe`, `mengine.exe`, `mengine-bench.exe`, `mengine-profile.exe`, `mengine-ablate.exe`, with the CUDA runtime DLLs copied next to them.
+
+```bat
+build\apps\mengine-serve.exe --model-dir C:\path\to\Muse-Glimmer-1.5-30B-NVFP4-Abliterated --dflash-dir C:\path\to\Muse-Glimmer-1.5-30B-NVFP4-Abliterated\dflash2 --host 127.0.0.1 --port 8004 --ctx auto
+```
+
+</details>
+
+<details>
 <summary><strong>Direct Server, CLI &amp; Benchmark Commands</strong></summary>
 
 ```bash
