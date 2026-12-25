@@ -85,6 +85,9 @@ struct EngineOptions {
     bool enable_vision       = true; // auto-load native vision encoder when vision weights exist
     int read_threads         = 8;    // parallel safetensors loader threads
     std::uint32_t snapshots  = 6;
+    // Optional RAM parked-branch budget override (nullopt = auto: min(avail/4, 8 GiB)).
+    std::optional<std::uint64_t> ram_cache_max_bytes;
+    std::uint32_t max_branches = 4;
     // Optional directory for disk-backed persistent KV prefix cache (empty = disabled).
     std::filesystem::path kv_cache_dir;
     std::uint64_t kv_cache_max_bytes = 8ULL << 30;

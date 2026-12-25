@@ -163,6 +163,17 @@ bool parse_engine_flag(std::string_view arg, const RequireValue& value, EngineOp
             static_cast<std::uint32_t>(parse_nonnegative_int(value("--snapshots"), "--snapshots"));
         return true;
     }
+    if (arg == "--ram-cache-gib") {
+        const float gib =
+            parse_float_in(value("--ram-cache-gib"), "--ram-cache-gib", 0.0f, 1024.0f);
+        options.ram_cache_max_bytes = static_cast<std::uint64_t>(gib * double(1ULL << 30));
+        return true;
+    }
+    if (arg == "--max-branches") {
+        options.max_branches = static_cast<std::uint32_t>(
+            parse_nonnegative_int(value("--max-branches"), "--max-branches"));
+        return true;
+    }
     if (arg == "--kv-cache-dir") {
         options.kv_cache_dir = value("--kv-cache-dir");
         return true;
@@ -240,6 +251,8 @@ std::string engine_flags_usage() {
            "  --no-vision             Disable native vision encoder (saves ~1.6 GiB VRAM)\n"
            "  --kv-cache-dir PATH     Optional persistent disk KV prefix cache directory\n"
            "  --kv-cache-max-gib F    Max disk KV cache size in GiB (default 8)\n"
+           "  --ram-cache-gib F       Max RAM parked-branch cache in GiB (default auto up to 8)\n"
+           "  --max-branches N        Max parked RAM conversation branches (default 4)\n"
            "  --snapshots N           Pinned linear prefix snapshot slots (default 6)\n"
            "  --device N              CUDA device index (default 0)\n"
            "  --read-threads N        Parallel safetensors reader threads (default 8)\n"

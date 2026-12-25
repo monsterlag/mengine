@@ -87,6 +87,9 @@ public:
 
     [[nodiscard]] std::size_t snapshot_full_bytes(std::int32_t pos) const noexcept;
     void snapshot_full_to(void* host_dst) const;
+    // Capture a full snapshot at prefix `pos <= position_` using optional previously captured
+    // fixed-ring bytes (`fixed_src`, size == snapshot_fixed_bytes()) + append-only global KV [0..pos).
+    void snapshot_full_at(void* host_dst, std::int32_t pos, const void* fixed_src = nullptr) const;
     void restore_full_from(const void* host_src, std::size_t bytes, std::int32_t pos);
 
     // Runtime directional ablation hooks (for mengine-ablate).

@@ -279,7 +279,8 @@ public:
                                                       enable_dflash);
         runner_->warmup_graphs();
 
-        sessions_ = std::make_unique<engine::SessionStore>(options_.snapshots);
+        sessions_ = std::make_unique<engine::SessionStore>(
+            options_.snapshots, options_.ram_cache_max_bytes, options_.max_branches);
         if (!options_.kv_cache_dir.empty()) {
             engine::SessionStore::DiskCacheConfig dcfg{};
             dcfg.dir         = options_.kv_cache_dir;
@@ -364,8 +365,10 @@ public:
     std::mutex queue_mu_;
     std::condition_variable queue_cv_;
     std::deque<QueuedRequest> queue_;
-    bool stopping_       = false;
-    bool active_request_ = false;
+    bool stopping_                = false;
+    bool active_request_          = false;
+    bool last_allow_reuse_        = false;
+    std::int32_t last_prompt_len_ = 0;
     std::thread worker_;
 
     mutable std::mutex stats_mu_;
@@ -378,12 +381,21 @@ public:
             {
                 std::unique_lock<std::mutex> lk(queue_mu_);
                 queue_cv_.wait(lk, [&]() { return stopping_ || !queue_.empty(); });
-                if (stopping_ && queue_.empty()) return;
+                if (stopping_ && queue_.empty()) {
+                    const std::int32_t snap_pos =
+                        last_prompt_len_ >= 1024 ? last_prompt_len_ : runtime_->position();
+                    if (last_allow_reuse_ && sessions_->disk_cache_enabled() && snap_pos >= 1024) {
+                        sessions_->save_disk_branch(*runtime_, live_key_seq_, /*min_delta_tokens=*/0,
+                                                    snap_pos);
+                    }
+                    return;
+                }
                 req = std::move(queue_.front());
                 queue_.pop_front();
                 active_request_ = true;
             }
 
+            bool completed = false;
             try {
                 if (req.handle->cancel_requested.load(std::memory_order_acquire)) {
                     throw RequestError(RequestErrorKind::Cancelled, "request cancelled in queue");
@@ -393,13 +405,26 @@ public:
                 }
                 auto res = execute_request(req);
                 req.handle->complete(std::move(res));
+                completed = true;
             } catch (...) {
                 req.handle->fail(std::current_exception());
             }
 
+            bool has_queued = false;
             {
                 std::lock_guard<std::mutex> lk(queue_mu_);
                 active_request_ = false;
+                has_queued      = !queue_.empty();
+            }
+
+            // Persist prompt-boundary disk KV checkpoint off the client-facing hot path when idle.
+            // Snapshotting at `last_prompt_len_` uses the fixed rings captured at end of prefill
+            // plus append-only global KV [0..last_prompt_len_), guaranteeing a 100% prefix match
+            // on the next turn even when the model emitted thinking tokens that the client strips.
+            if (completed && !has_queued && last_allow_reuse_ && sessions_->disk_cache_enabled() &&
+                last_prompt_len_ >= 1024) {
+                sessions_->save_disk_branch(*runtime_, live_key_seq_, engine::kDiskCheckpointInterval,
+                                            last_prompt_len_);
             }
         }
     }
@@ -490,9 +515,19 @@ public:
                 reused = best_live;
             } else {
                 // Park live conversation before diverging if it was non-trivial.
-                if (runtime_->position() >= 256 && live_lcp < std::size_t(runtime_->position()) / 2) {
+                // Park at `last_prompt_len_` (clean pre-thinking prompt boundary) so returning
+                // turns always match even after reasoning or tool-call re-serialization.
+                const std::int32_t park_pos =
+                    (last_prompt_len_ >= 256 && last_prompt_len_ <= runtime_->position())
+                        ? last_prompt_len_
+                        : runtime_->position();
+                if (park_pos >= 256 && live_lcp < std::size_t(park_pos) / 2) {
                     sessions_->park_branch(*runtime_, live_key_seq_,
-                                           ram_match ? ram_match->id : 0);
+                                           ram_match ? ram_match->id : 0, park_pos);
+                    if (last_allow_reuse_ && sessions_->disk_cache_enabled() && park_pos >= 1024) {
+                        sessions_->save_disk_branch(*runtime_, live_key_seq_, /*min_delta_tokens=*/0,
+                                                    park_pos);
+                    }
                 }
                 if (ram_pos > 0 && ram_pos >= disk_pos) {
                     reused       = sessions_->restore_branch(*runtime_, ram_match->id);
@@ -507,6 +542,7 @@ public:
             }
         }
 
+        last_prompt_len_ = 0;
         if (reused == 0) {
             runtime_->reset();
             sessions_->clear();
@@ -584,12 +620,12 @@ public:
         live_seq_.assign(ptoks.begin(), ptoks.end());
         live_key_seq_.assign(pkeys.begin(), pkeys.end());
 
-        // Snapshot at end of prompt for fast retry/branch reuse + optional disk cache.
+        last_allow_reuse_ = allow_reuse;
+        last_prompt_len_  = prompt_len;
+        // Snapshot fixed ring state at end of prompt for fast linear rollback & prompt-boundary
+        // RAM/disk persistence (disk I/O runs asynchronously off the TTFT hot path).
         if (prompt_len >= 256) {
             sessions_->take(*runtime_);
-            if (sessions_->disk_cache_enabled() && prompt_len >= 1024) {
-                sessions_->save_disk_branch(*runtime_, live_key_seq_);
-            }
         }
 
         // 3. Configure sampling & run first_token() + decode/speculation loop.
@@ -821,6 +857,13 @@ public:
 
         if (!stopped && runtime_->position() + 1 >= max_ctx && generated.size() < max_out) {
             finish_fallback = FinishReason::ContextCapacity;
+        }
+
+        // If speculative decode stopped early before consuming all committed draft tokens,
+        // rewind runtime_ to match live_key_seq_ so snapshots stay 1:1 with committed tokens.
+        if (live_key_seq_.size() < std::size_t(runtime_->position()) &&
+            runtime_->can_rewind_in_place(static_cast<std::int32_t>(live_key_seq_.size()))) {
+            runtime_->set_position(static_cast<std::int32_t>(live_key_seq_.size()));
         }
 
         // Record output into cross-request suffix cache + take end-of-turn snapshot!
