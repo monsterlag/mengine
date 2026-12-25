@@ -178,6 +178,11 @@ bool parse_engine_flag(std::string_view arg, const RequireValue& value, EngineOp
             static_cast<std::uint32_t>(parse_nonnegative_int(value("--max-pending"), "--max-pending"));
         return true;
     }
+    if (arg == "--pending-timeout-ms") {
+        options.pending_timeout_ms = static_cast<std::uint32_t>(
+            parse_nonnegative_int(value("--pending-timeout-ms"), "--pending-timeout-ms"));
+        return true;
+    }
     return false;
 }
 
@@ -243,6 +248,8 @@ std::string engine_flags_usage() {
            "  --snapshots N           Pinned linear prefix snapshot slots (default 6)\n"
            "  --device N              CUDA device index (default 0)\n"
            "  --read-threads N        Parallel safetensors reader threads (default 8)\n"
+           "  --max-pending N         Max queued requests before HTTP 429 (default 8)\n"
+           "  --pending-timeout-ms N  Max request queue wait in ms (default 30000)\n"
            "  --chat-template FILE    Override chat_template.jinja path\n";
 }
 
