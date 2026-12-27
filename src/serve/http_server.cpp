@@ -91,6 +91,14 @@ std::string anthropic_stop_reason(FinishReason fr, bool has_tool_calls) {
     return "end_turn";
 }
 
+bool is_tool_choice_none(const json& body) {
+    if (!body.contains("tool_choice")) return false;
+    const auto& tc = body["tool_choice"];
+    if (tc.is_string()) return tc.get<std::string>() == "none";
+    if (tc.is_object()) return tc.value("type", std::string{}) == "none";
+    return false;
+}
+
 ChatRole parse_role(std::string_view r) {
     if (r == "system") return ChatRole::System;
     if (r == "developer") return ChatRole::Developer;
@@ -218,7 +226,7 @@ ParsedOpenAiReq parse_openai_chat_request(const json& body, const ServeOptions& 
         req.prompt.messages.push_back(std::move(m));
     }
 
-    if (body.contains("tools") && body["tools"].is_array()) {
+    if (!is_tool_choice_none(body) && body.contains("tools") && body["tools"].is_array()) {
         for (const auto& t : body["tools"]) {
             req.prompt.options.tool_jsons.push_back(t.dump());
         }
@@ -437,7 +445,7 @@ ParsedAnthropicReq parse_anthropic_request(const json& body, const ServeOptions&
     }
 
     // Translate Anthropic tools ({name, description, input_schema}) -> OpenAI tool JSONs.
-    if (body.contains("tools") && body["tools"].is_array()) {
+    if (!is_tool_choice_none(body) && body.contains("tools") && body["tools"].is_array()) {
         for (const auto& t : body["tools"]) {
             if (!t.is_object() || !t.contains("name")) continue;
             json fn = {{"name", t["name"]},
@@ -819,7 +827,9 @@ void HttpServer::handle_openai_chat(const httplib::Request& req, httplib::Respon
                                  {{"prompt_tokens", result.prompt.prompt_tokens},
                                   {"completion_tokens", result.generated_token_ids.size()},
                                   {"total_tokens",
-                                   result.prompt.prompt_tokens + result.generated_token_ids.size()}}},
+                                   result.prompt.prompt_tokens + result.generated_token_ids.size()},
+                                  {"prompt_tokens_details",
+                                   {{"cached_tokens", result.reused_prompt_tokens}}}}},
                             });
                         }
                         const std::string done = "data: [DONE]\n\n";
