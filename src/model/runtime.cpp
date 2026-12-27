@@ -6,6 +6,7 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <cstring>
 #include <chrono>
 #include <stdexcept>
 
@@ -269,14 +270,27 @@ std::size_t ModelRuntime::snapshot_full_bytes(std::int32_t pos) const noexcept {
 }
 
 void ModelRuntime::snapshot_full_to(void* host_dst) const {
+    snapshot_full_at(host_dst, position_, nullptr);
+}
+
+void ModelRuntime::snapshot_full_at(void* host_dst, std::int32_t pos, const void* fixed_src) const {
+    if (pos < 0 || pos > position_) {
+        throw std::out_of_range("ModelRuntime::snapshot_full_at out of bounds");
+    }
     device_.bind_to_current_thread();
     auto* dst = static_cast<unsigned char*>(host_dst);
-    for (const auto& r : state_->snapshot_regions()) {
-        CUDA_CHECK(cudaMemcpyAsync(dst, r.data, r.bytes, cudaMemcpyDeviceToHost, device_.stream));
-        dst += r.bytes;
+    if (fixed_src) {
+        const std::size_t fixed_nb = snapshot_fixed_bytes();
+        std::memcpy(dst, fixed_src, fixed_nb);
+        dst += fixed_nb;
+    } else {
+        for (const auto& r : state_->snapshot_regions()) {
+            CUDA_CHECK(cudaMemcpyAsync(dst, r.data, r.bytes, cudaMemcpyDeviceToHost, device_.stream));
+            dst += r.bytes;
+        }
     }
     const std::size_t page       = kernels::kGlobalKvPageSize;
-    const std::size_t active_tok = ((std::size_t(std::max(0, position_)) + page - 1) / page) * page;
+    const std::size_t active_tok = ((std::size_t(std::max(0, pos)) + page - 1) / page) * page;
     for (const auto& pr : ModelState::position_regions(state_->options())) {
         const std::size_t nb = std::min(pr.bytes, active_tok * pr.bytes_per_token);
         if (nb > 0) {
