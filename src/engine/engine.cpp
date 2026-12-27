@@ -382,6 +382,7 @@ public:
                 std::unique_lock<std::mutex> lk(queue_mu_);
                 queue_cv_.wait(lk, [&]() { return stopping_ || !queue_.empty(); });
                 if (stopping_ && queue_.empty()) {
+                    lk.unlock();
                     const std::int32_t snap_pos =
                         last_prompt_len_ >= 1024 ? last_prompt_len_ : runtime_->position();
                     if (last_allow_reuse_ && sessions_->disk_cache_enabled() && snap_pos >= 1024) {

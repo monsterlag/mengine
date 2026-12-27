@@ -720,6 +720,7 @@ void SessionStore::write_disk_job(PendingDiskWrite job) {
             out.write(reinterpret_cast<const char*>(job.tokens.data()),
                       std::streamsize(job.tokens.size() * sizeof(std::int32_t)));
             out.write(reinterpret_cast<const char*>(job.payload->data()), std::streamsize(nb));
+            out.flush();
             write_ok = out.good();
         }
     }
