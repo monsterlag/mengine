@@ -36,9 +36,10 @@ public:
 private:
     void register_routes();
     bool check_auth(const httplib::Request& req, httplib::Response& res, bool anthropic) const;
-    void apply_cors(httplib::Response& res) const;
+    void apply_cors(const httplib::Request& req, httplib::Response& res) const;
 
     void handle_health(const httplib::Request& req, httplib::Response& res) const;
+    void handle_metrics(const httplib::Request& req, httplib::Response& res) const;
     void handle_models(const httplib::Request& req, httplib::Response& res) const;
     void handle_model(const httplib::Request& req, httplib::Response& res) const;
     void handle_openai_chat(const httplib::Request& req, httplib::Response& res);

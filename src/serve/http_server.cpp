@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <chrono>
 #include <ctime>
+#include <locale>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -280,9 +281,16 @@ ParsedOpenAiReq parse_openai_chat_request(const json& body, const ServeOptions& 
     req.options.execution.requested_output_tokens = static_cast<std::uint32_t>(max_tok);
 
     req.options.execution.thinking.budget = srv.default_thinking_budget;
-    if (body.contains("thinking_budget") && body["thinking_budget"].is_number_integer()) {
+    if (body.contains("thinking_budget") && !body["thinking_budget"].is_null()) {
+        if (!body["thinking_budget"].is_number_integer()) {
+            throw RequestError(RequestErrorKind::InvalidRequest,
+                               "thinking_budget must be a non-negative integer");
+        }
         const int b = body["thinking_budget"].get<int>();
-        if (b >= 0) req.options.execution.thinking.budget = static_cast<std::uint32_t>(b);
+        if (b < 0) {
+            throw RequestError(RequestErrorKind::InvalidRequest, "thinking_budget must be >= 0");
+        }
+        req.options.execution.thinking.budget = static_cast<std::uint32_t>(b);
     }
 
     if (body.contains("stop")) {
@@ -467,9 +475,17 @@ ParsedAnthropicReq parse_anthropic_request(const json& body, const ServeOptions&
         } else if (tt == "enabled") {
             req.prompt.options.enable_thinking = true;
             if (body["thinking"].contains("budget_tokens") &&
-                body["thinking"]["budget_tokens"].is_number_integer()) {
+                !body["thinking"]["budget_tokens"].is_null()) {
+                if (!body["thinking"]["budget_tokens"].is_number_integer()) {
+                    throw RequestError(RequestErrorKind::InvalidRequest,
+                                       "thinking.budget_tokens must be a positive integer");
+                }
                 const int b = body["thinking"]["budget_tokens"].get<int>();
-                if (b > 0) req.options.execution.thinking.budget = static_cast<std::uint32_t>(b);
+                if (b <= 0) {
+                    throw RequestError(RequestErrorKind::InvalidRequest,
+                                       "thinking.budget_tokens must be > 0");
+                }
+                req.options.execution.thinking.budget = static_cast<std::uint32_t>(b);
             }
         }
     }
@@ -569,11 +585,24 @@ void HttpServer::run_stats_reporter() {
     }
 }
 
-void HttpServer::apply_cors(httplib::Response& res) const {
+void HttpServer::apply_cors(const httplib::Request& req, httplib::Response& res) const {
     if (!options_.enable_cors) return;
     res.set_header("Access-Control-Allow-Origin", "*");
-    res.set_header("Access-Control-Allow-Headers",
-                   "Authorization, Content-Type, x-api-key, anthropic-version");
+    const std::string req_hdrs = req.get_header_value("Access-Control-Request-Headers");
+    bool safe_hdrs             = !req_hdrs.empty();
+    for (unsigned char c : req_hdrs) {
+        if (c < 0x20 || c == 0x7f) {
+            safe_hdrs = false;
+            break;
+        }
+    }
+    if (safe_hdrs) {
+        res.set_header("Access-Control-Allow-Headers", req_hdrs);
+        res.set_header("Vary", "Access-Control-Request-Headers");
+    } else {
+        res.set_header("Access-Control-Allow-Headers",
+                       "Authorization, Content-Type, x-api-key, anthropic-version");
+    }
     res.set_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
 }
 
@@ -595,33 +624,37 @@ bool HttpServer::check_auth(const httplib::Request& req, httplib::Response& res,
 }
 
 void HttpServer::register_routes() {
-    server_.Options(R"(/.*)", [this](const httplib::Request&, httplib::Response& res) {
-        apply_cors(res);
+    server_.Options(R"(/.*)", [this](const httplib::Request& req, httplib::Response& res) {
+        apply_cors(req, res);
         res.status = 204;
     });
     server_.Get("/health", [this](const httplib::Request& req, httplib::Response& res) {
-        apply_cors(res);
+        apply_cors(req, res);
         handle_health(req, res);
     });
+    server_.Get("/metrics", [this](const httplib::Request& req, httplib::Response& res) {
+        apply_cors(req, res);
+        handle_metrics(req, res);
+    });
     server_.Get("/v1/models", [this](const httplib::Request& req, httplib::Response& res) {
-        apply_cors(res);
+        apply_cors(req, res);
         handle_models(req, res);
     });
     server_.Get(R"(/v1/models/(.+))", [this](const httplib::Request& req, httplib::Response& res) {
-        apply_cors(res);
+        apply_cors(req, res);
         handle_model(req, res);
     });
     server_.Post("/v1/chat/completions", [this](const httplib::Request& req, httplib::Response& res) {
-        apply_cors(res);
+        apply_cors(req, res);
         handle_openai_chat(req, res);
     });
     server_.Post("/v1/messages", [this](const httplib::Request& req, httplib::Response& res) {
-        apply_cors(res);
+        apply_cors(req, res);
         handle_anthropic_messages(req, res);
     });
     server_.Post("/v1/messages/count_tokens",
                  [this](const httplib::Request& req, httplib::Response& res) {
-                     apply_cors(res);
+                     apply_cors(req, res);
                      handle_anthropic_count_tokens(req, res);
                  });
 }
@@ -646,6 +679,98 @@ void HttpServer::handle_health(const httplib::Request&, httplib::Response& res) 
     };
     res.status = 200;
     res.set_content(body.dump(), "application/json");
+}
+
+void HttpServer::handle_metrics(const httplib::Request&, httplib::Response& res) const {
+    if (!engine_ || !engine_->is_available()) {
+        res.status = 503;
+        res.set_content("# engine loading\n", "text/plain; version=0.0.4; charset=utf-8");
+        return;
+    }
+    const auto mem = engine_->memory_summary();
+    const auto st  = engine_->runtime_stats();
+
+    std::ostringstream out;
+    out.imbue(std::locale::classic());
+    out.setf(std::ios::fixed);
+    out.precision(6);
+
+    auto emit_counter = [&](const char* name, const char* help, auto val) {
+        out << "# HELP " << name << ' ' << help << '\n'
+            << "# TYPE " << name << " counter\n"
+            << name << ' ' << val << '\n';
+    };
+    auto emit_gauge = [&](const char* name, const char* help, auto val) {
+        out << "# HELP " << name << ' ' << help << '\n'
+            << "# TYPE " << name << " gauge\n"
+            << name << ' ' << val << '\n';
+    };
+
+    emit_counter("mengine_requests_total", "Total completed requests.", st.requests);
+    emit_gauge("mengine_requests_active", "Currently executing requests (0 or 1).",
+               st.active_request ? 1 : 0);
+    emit_gauge("mengine_requests_waiting", "Requests waiting in the FIFO queue.",
+               st.waiting_requests);
+    emit_counter("mengine_prefill_tokens_total", "Total computed prompt prefill tokens.",
+                 st.computed_prefill_tokens);
+    emit_counter("mengine_reused_prompt_tokens_total",
+                 "Total prompt tokens reused from prefix caches.", st.reused_prompt_tokens);
+    emit_counter("mengine_decode_tokens_total", "Total committed output tokens.",
+                 st.committed_decode_tokens);
+    emit_counter("mengine_decode_steps_total", "Total decode/verify steps executed.",
+                 st.decode_steps);
+    emit_counter("mengine_prefill_seconds_total", "Cumulative prompt prefill seconds.",
+                 st.prefill_seconds);
+    emit_counter("mengine_decode_seconds_total", "Cumulative decode seconds.", st.decode_seconds);
+    emit_counter("mengine_dflash_rounds_total", "Total DFlash-2 speculative rounds.",
+                 st.dflash_rounds);
+    emit_counter("mengine_dflash_drafted_tokens_total", "Total DFlash-2 drafted tokens.",
+                 st.dflash_drafted_tokens);
+    emit_counter("mengine_dflash_accepted_tokens_total", "Total DFlash-2 accepted draft tokens.",
+                 st.dflash_accepted_tokens);
+    emit_counter("mengine_lookup_rounds_total", "Total prompt-lookup speculative rounds.",
+                 st.lookup_rounds);
+    emit_counter("mengine_lookup_drafted_tokens_total", "Total prompt-lookup drafted tokens.",
+                 st.lookup_drafted_tokens);
+    emit_counter("mengine_lookup_accepted_tokens_total",
+                 "Total prompt-lookup accepted draft tokens.", st.lookup_accepted_tokens);
+    emit_counter("mengine_snapshot_restores_total", "Total prefix snapshot/branch/disk restores.",
+                 st.snapshot_restores);
+
+    emit_gauge("mengine_max_context_tokens", "Configured maximum context length in tokens.",
+               mem.max_context);
+    emit_gauge("mengine_vram_target_bytes", "Target backbone weight bytes in VRAM.",
+               mem.target_weight_bytes);
+    emit_gauge("mengine_vram_dflash_bytes", "DFlash drafter weight bytes in VRAM.",
+               mem.dflash_weight_bytes);
+    emit_gauge("mengine_vram_vision_bytes", "Vision encoder weight bytes in VRAM.",
+               mem.vision_weight_bytes);
+    emit_gauge("mengine_vram_state_bytes", "Mapped KV/ring state bytes in VRAM.", mem.state_bytes);
+    emit_gauge("mengine_vram_workspace_bytes", "Scratch workspace bytes in VRAM.",
+               mem.workspace_bytes);
+    emit_gauge("mengine_host_pinned_bytes", "Pinned linear snapshot bytes in host RAM.",
+               mem.host_pinned_bytes);
+    emit_gauge("mengine_snapshot_slots", "Configured linear pinned snapshot slots.",
+               mem.snapshot_slots);
+    emit_gauge("mengine_snapshot_occupied", "Occupied linear pinned snapshot slots.",
+               mem.snapshot_occupied);
+    emit_gauge("mengine_ram_branch_budget_bytes", "Configured RAM parked-branch budget in bytes.",
+               mem.ram_branch_budget_bytes);
+    emit_gauge("mengine_ram_branch_bytes", "Current RAM parked-branch occupancy in bytes.",
+               mem.ram_branch_bytes);
+    emit_gauge("mengine_ram_branch_max", "Configured maximum RAM parked branches.",
+               mem.ram_branch_max);
+    emit_gauge("mengine_ram_branch_count", "Current number of parked RAM branches.",
+               mem.ram_branch_count);
+    emit_gauge("mengine_disk_kv_capacity_bytes", "Configured disk KV cache capacity in bytes.",
+               mem.disk_kv_max_bytes);
+    emit_gauge("mengine_disk_kv_bytes", "Current disk KV cache occupancy in bytes.",
+               mem.disk_kv_bytes);
+    emit_gauge("mengine_disk_kv_entries", "Current number of disk KV cache entries.",
+               mem.disk_kv_entries);
+
+    res.status = 200;
+    res.set_content(out.str(), "text/plain; version=0.0.4; charset=utf-8");
 }
 
 void HttpServer::handle_models(const httplib::Request& req, httplib::Response& res) const {

@@ -480,9 +480,16 @@ struct MemorySummary {
     std::size_t vision_weight_bytes  = 0;
     std::size_t state_bytes          = 0;
     std::size_t workspace_bytes      = 0;
-    std::size_t host_pinned_bytes    = 0;
-    std::uint32_t snapshot_slots     = 0;
-    std::uint32_t snapshot_occupied  = 0;
+    std::size_t host_pinned_bytes       = 0;
+    std::uint32_t snapshot_slots        = 0;
+    std::uint32_t snapshot_occupied     = 0;
+    std::size_t ram_branch_budget_bytes = 0;
+    std::size_t ram_branch_bytes        = 0;
+    std::uint32_t ram_branch_max        = 0;
+    std::uint32_t ram_branch_count      = 0;
+    std::uint64_t disk_kv_max_bytes     = 0;
+    std::uint64_t disk_kv_bytes         = 0;
+    std::uint32_t disk_kv_entries       = 0;
 };
 
 struct RuntimeStats {

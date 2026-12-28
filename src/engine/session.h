@@ -113,15 +113,22 @@ public:
 
     [[nodiscard]] std::uint32_t slots() const noexcept { return slots_; }
     [[nodiscard]] std::uint32_t occupied() const noexcept {
-        return static_cast<std::uint32_t>(entries_.size());
+        return occupied_atomic_.load(std::memory_order_relaxed);
     }
-    [[nodiscard]] std::size_t pinned_bytes() const noexcept;
+    [[nodiscard]] std::size_t pinned_bytes() const noexcept {
+        return pinned_bytes_atomic_.load(std::memory_order_relaxed);
+    }
     [[nodiscard]] std::size_t branch_budget_bytes() const noexcept { return branch_budget_bytes_; }
     [[nodiscard]] std::size_t max_branches() const noexcept { return max_branches_; }
-    [[nodiscard]] std::size_t branch_count() const noexcept { return branches_.size(); }
-    [[nodiscard]] std::size_t branch_bytes() const noexcept { return branch_bytes_; }
+    [[nodiscard]] std::size_t branch_count() const noexcept {
+        return branch_count_atomic_.load(std::memory_order_relaxed);
+    }
+    [[nodiscard]] std::size_t branch_bytes() const noexcept {
+        return branch_bytes_atomic_.load(std::memory_order_relaxed);
+    }
     [[nodiscard]] std::size_t disk_entry_count() const;
     [[nodiscard]] std::uint64_t disk_bytes() const;
+    [[nodiscard]] std::uint64_t disk_max_bytes() const;
 
 private:
     struct PendingDiskWrite {
@@ -131,6 +138,7 @@ private:
         std::shared_ptr<const std::vector<std::uint8_t>> payload;
     };
 
+    void sync_ram_telemetry() noexcept;
     [[nodiscard]] const void* find_fixed_at(std::int32_t pos) const noexcept;
     [[nodiscard]] std::int32_t resolve_snapshot_pos(const model::ModelRuntime& rt,
                                                     std::int32_t target_pos,
@@ -155,6 +163,10 @@ private:
     std::vector<Entry> entries_;
     std::vector<std::unique_ptr<PinnedHostBuffer>> free_;
     std::vector<Branch> branches_;
+    std::atomic<std::uint32_t> occupied_atomic_{0};
+    std::atomic<std::size_t> pinned_bytes_atomic_{0};
+    std::atomic<std::size_t> branch_count_atomic_{0};
+    std::atomic<std::size_t> branch_bytes_atomic_{0};
 
     std::atomic<bool> disk_enabled_{false};
     DiskCacheConfig disk_cfg_{};
