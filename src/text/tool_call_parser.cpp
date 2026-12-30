@@ -5,6 +5,7 @@
 #include <cctype>
 #include <cstdlib>
 #include <string>
+#include <utility>
 
 namespace mengine::text {
 namespace {
@@ -128,6 +129,48 @@ void add_fn_schema(const nlohmann::json& fn, const std::string& prefix, ToolSche
     out.emplace(ds.name, std::move(ds));
 }
 
+std::pair<std::string, const DeclaredToolSchema*> resolve_declared_tool_name(
+    std::string raw_name, const ToolSchemaMap& schemas) {
+    if (schemas.empty()) {
+        return {std::move(raw_name), nullptr};
+    }
+    if (auto it = schemas.find(raw_name); it != schemas.end()) {
+        return {std::move(raw_name), &it->second};
+    }
+
+    // Muse Glimmer's chat template includes `example_tool_name_1.example_function_name_1`
+    // in few-shot examples even for flat (un-namespaced) tools, so the model occasionally
+    // emits doubled self-names (`bash.bash`) or synthetic wrapper prefixes (`functions.bash`).
+    // Normalize strictly against declared tool schemas so valid calls dispatch and keep typed
+    // parameter coercion without misrouting genuinely unknown namespaced names.
+    if (raw_name.size() >= 3 && (raw_name.size() % 2) == 1) {
+        const std::size_t mid = raw_name.size() / 2;
+        if (raw_name[mid] == '.' &&
+            std::string_view(raw_name.data(), mid) ==
+                std::string_view(raw_name.data() + mid + 1, mid)) {
+            std::string candidate(raw_name.data(), mid);
+            if (auto it = schemas.find(candidate); it != schemas.end()) {
+                return {std::move(candidate), &it->second};
+            }
+        }
+    }
+
+    const std::size_t dot = raw_name.find('.');
+    if (dot != std::string::npos && dot > 0 && dot + 1 < raw_name.size()) {
+        const std::string_view prefix(raw_name.data(), dot);
+        const std::string_view suffix(raw_name.data() + dot + 1, raw_name.size() - dot - 1);
+        if (prefix == "functions" || prefix == "function" || prefix == "tools" ||
+            prefix == "tool" || prefix == "default_api") {
+            std::string candidate(suffix);
+            if (auto it = schemas.find(candidate); it != schemas.end()) {
+                return {std::move(candidate), &it->second};
+            }
+        }
+    }
+
+    return {std::move(raw_name), nullptr};
+}
+
 } // namespace
 
 ToolSchemaMap build_tool_schema_map(const std::vector<std::string>& tool_jsons) {
@@ -202,8 +245,14 @@ ParsedToolCalls parse_atem_tool_calls(std::string_view body, const ToolSchemaMap
             res.diagnostics.fallback_reason = ToolCallParseFallbackReason::MalformedStructure;
             return res;
         }
-        const std::string fn_name = unescape_xml_attr(inv_attrs.substr(name_v0, name_v1 - name_v0));
-        if (fn_name.empty() || fn_name.size() > max_name_len) {
+        std::string fn_name = unescape_xml_attr(inv_attrs.substr(name_v0, name_v1 - name_v0));
+        if (fn_name.empty()) {
+            res.calls.clear();
+            res.diagnostics.fallback_reason = ToolCallParseFallbackReason::InvalidToolName;
+            return res;
+        }
+        auto [resolved_name, dschema] = resolve_declared_tool_name(std::move(fn_name), schemas);
+        if (resolved_name.size() > max_name_len) {
             res.calls.clear();
             res.diagnostics.fallback_reason = ToolCallParseFallbackReason::InvalidToolName;
             return res;
@@ -214,12 +263,6 @@ ParsedToolCalls parse_atem_tool_calls(std::string_view body, const ToolSchemaMap
             res.calls.clear();
             res.diagnostics.fallback_reason = ToolCallParseFallbackReason::MalformedStructure;
             return res;
-        }
-
-        const DeclaredToolSchema* dschema = nullptr;
-        if (!schemas.empty()) {
-            auto it = schemas.find(fn_name);
-            if (it != schemas.end()) dschema = &it->second;
         }
 
         const std::string_view inv_body =
@@ -271,7 +314,7 @@ ParsedToolCalls parse_atem_tool_calls(std::string_view body, const ToolSchemaMap
             ppos = pclose + kCloseParam.size();
         }
 
-        res.calls.push_back(GeneratedToolCall{fn_name, args.dump()});
+        res.calls.push_back(GeneratedToolCall{std::move(resolved_name), args.dump()});
         ++res.diagnostics.structured_call_count;
         pos = inv_close + kCloseInvoke.size();
     }

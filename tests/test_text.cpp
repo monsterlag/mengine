@@ -62,10 +62,102 @@ int main() {
     using namespace mengine;
     using namespace mengine::text;
 
+    // 0. Pure ATEM tool-call parser normalization tests (no model weights required)
+    {
+        const std::vector<std::string> tool_jsons = {
+            R"({"type":"function","function":{"name":"bash","parameters":{"type":"object","properties":{"command":{"type":"string"},"timeout":{"type":"integer"}}}}})",
+            R"({"type":"function","function":{"name":"codemode","parameters":{"type":"object","properties":{"code":{"type":"string"}}}}})",
+            R"({"type":"function","function":{"name":"my.tool","parameters":{"type":"object","properties":{"flag":{"type":"boolean"}}}}})",
+            R"({"type":"namespace","name":"git","tools":[{"type":"function","function":{"name":"status","parameters":{"type":"object","properties":{}}}}]})",
+        };
+        const ToolSchemaMap schemas = build_tool_schema_map(tool_jsons);
+
+        // Doubled self-name: bash.bash -> bash with typed parameter coercion
+        {
+            const std::string body =
+                "<atem:function_calls>\n"
+                "<atem:invoke name=\"bash.bash\">\n"
+                "<atem:parameter name=\"command\">echo hi</atem:parameter>\n"
+                "<atem:parameter name=\"timeout\">30</atem:parameter>\n"
+                "</atem:invoke>\n"
+                "</atem:function_calls>";
+            auto parsed = parse_atem_tool_calls(body, schemas, 128);
+            expect(parsed.calls.size() == 1, "doubled bash.bash parsed");
+            if (parsed.calls.size() == 1) {
+                expect(parsed.calls[0].name == "bash", "doubled bash.bash normalized to bash");
+                expect(parsed.calls[0].arguments_json == "{\"command\":\"echo hi\",\"timeout\":30}",
+                       "doubled bash.bash kept typed schema coercion");
+            }
+        }
+
+        // Doubled dotted tool name: my.tool.my.tool -> my.tool
+        {
+            const std::string body =
+                "<atem:function_calls>\n"
+                "<atem:invoke name=\"my.tool.my.tool\">\n"
+                "<atem:parameter name=\"flag\">true</atem:parameter>\n"
+                "</atem:invoke>\n"
+                "</atem:function_calls>";
+            auto parsed = parse_atem_tool_calls(body, schemas, 128);
+            expect(parsed.calls.size() == 1 && parsed.calls[0].name == "my.tool" &&
+                       parsed.calls[0].arguments_json == "{\"flag\":true}",
+                   "doubled dotted tool name normalized");
+        }
+
+        // Synthetic wrapper prefixes: functions.codemode, tools.bash, default_api.bash
+        for (const char* prefixed : {"functions.bash", "tools.bash", "default_api.bash"}) {
+            const std::string body = std::string("<atem:function_calls>\n<atem:invoke name=\"") +
+                                     prefixed +
+                                     "\">\n<atem:parameter name=\"command\">ls</atem:parameter>\n"
+                                     "</atem:invoke>\n</atem:function_calls>";
+            auto parsed = parse_atem_tool_calls(body, schemas, 128);
+            expect(parsed.calls.size() == 1 && parsed.calls[0].name == "bash",
+                   "generic prefix normalized to declared tool");
+        }
+
+        // Unrecognized namespace must NOT be silently stripped
+        {
+            const std::string body =
+                "<atem:function_calls>\n"
+                "<atem:invoke name=\"other.bash\">\n"
+                "<atem:parameter name=\"command\">ls</atem:parameter>\n"
+                "</atem:invoke>\n"
+                "</atem:function_calls>";
+            auto parsed = parse_atem_tool_calls(body, schemas, 128);
+            expect(parsed.calls.size() == 1 && parsed.calls[0].name == "other.bash",
+                   "unknown namespace preserved verbatim");
+        }
+
+        // Declared namespaced tool stays intact
+        {
+            const std::string body =
+                "<atem:function_calls>\n"
+                "<atem:invoke name=\"git.status\">\n"
+                "</atem:invoke>\n"
+                "</atem:function_calls>";
+            auto parsed = parse_atem_tool_calls(body, schemas, 128);
+            expect(parsed.calls.size() == 1 && parsed.calls[0].name == "git.status",
+                   "declared namespaced tool preserved");
+        }
+
+        // Empty schema map never mutates tool names
+        {
+            const std::string body =
+                "<atem:function_calls>\n"
+                "<atem:invoke name=\"bash.bash\">\n"
+                "</atem:invoke>\n"
+                "</atem:function_calls>";
+            auto parsed = parse_atem_tool_calls(body, {}, 128);
+            expect(parsed.calls.size() == 1 && parsed.calls[0].name == "bash.bash",
+                   "empty schema map preserves raw tool name");
+        }
+        std::printf("ATEM tool-name normalization tests complete (g_fail=%d)\n", g_fail);
+    }
+
     const std::filesystem::path model_dir = find_model_dir();
     if (model_dir.empty()) {
         std::printf("SKIP: no Muse Glimmer 1.5 tokenizer found (set MENGINE_MODEL_DIR to run)\n");
-        return 0;
+        return (g_fail == 0) ? 0 : 1;
     }
     auto fe                               = TextFrontend::load(model_dir);
     const Tokenizer& tok                  = fe.tokenizer();
@@ -172,6 +264,32 @@ int main() {
         expect(res.tool_calls[0].name == "get_weather", "tool call name");
         expect(res.tool_calls[0].arguments_json == "{\"city\":\"Tokyo\",\"days\":3}",
                "tool call typed JSON arguments");
+    }
+
+    // 4. OutputSession end-to-end test for doubled recipient & ATEM tool name (`get_weather.get_weather`)
+    {
+        const std::string doubled_out =
+            " to=get_weather.get_weather<|message|>"
+            "<atem:function_calls>\n"
+            "<atem:invoke name=\"get_weather.get_weather\">\n"
+            "<atem:parameter name=\"city\">Osaka</atem:parameter>\n"
+            "<atem:parameter name=\"days\">2</atem:parameter>\n"
+            "</atem:invoke>\n"
+            "</atem:function_calls><|eot|>";
+        auto ids2 = tok.encode(doubled_out, /*recognize_special=*/true);
+        OutputSession sess2(tok, {dims::kEosToken, dims::kEotToken}, sp, oo, prep.tool_schemas,
+                            nullptr);
+        for (TokenId id : ids2) {
+            if (sess2.push_token(id)) break;
+        }
+        auto res2 = sess2.finish(FinishReason::OutputLimit);
+        expect(res2.tool_calls.size() == 1, "OutputSession parsed doubled tool call");
+        if (res2.tool_calls.size() == 1) {
+            expect(res2.tool_calls[0].name == "get_weather",
+                   "OutputSession normalized get_weather.get_weather -> get_weather");
+            expect(res2.tool_calls[0].arguments_json == "{\"city\":\"Osaka\",\"days\":2}",
+                   "OutputSession typed JSON args after normalization");
+        }
     }
 
     if (g_fail == 0) {
