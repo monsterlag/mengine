@@ -108,7 +108,12 @@ std::uint64_t SessionStore::disk_bytes() const {
     return disk_bytes_;
 }
 
-std::size_t SessionStore::pinned_bytes() const noexcept {
+std::uint64_t SessionStore::disk_max_bytes() const {
+    std::lock_guard<std::mutex> lk(disk_mu_);
+    return disk_enabled_.load(std::memory_order_acquire) ? disk_cfg_.max_bytes : 0ULL;
+}
+
+void SessionStore::sync_ram_telemetry() noexcept {
     std::size_t sum = 0;
     for (const auto& e : entries_) {
         if (e.buffer) sum += e.buffer->size();
@@ -116,7 +121,10 @@ std::size_t SessionStore::pinned_bytes() const noexcept {
     for (const auto& b : free_) {
         if (b) sum += b->size();
     }
-    return sum;
+    occupied_atomic_.store(static_cast<std::uint32_t>(entries_.size()), std::memory_order_relaxed);
+    pinned_bytes_atomic_.store(sum, std::memory_order_relaxed);
+    branch_count_atomic_.store(branches_.size(), std::memory_order_relaxed);
+    branch_bytes_atomic_.store(branch_bytes_, std::memory_order_relaxed);
 }
 
 void SessionStore::drop_above(std::int32_t position) {
@@ -129,6 +137,7 @@ void SessionStore::drop_above(std::int32_t position) {
             ++it;
         }
     }
+    sync_ram_telemetry();
 }
 
 bool SessionStore::take(model::ModelRuntime& rt) {
@@ -155,6 +164,7 @@ bool SessionStore::take(model::ModelRuntime& rt) {
             try {
                 buf = std::make_unique<PinnedHostBuffer>(nb);
             } catch (...) {
+                sync_ram_telemetry();
                 return false;
             }
         }
@@ -168,6 +178,7 @@ bool SessionStore::take(model::ModelRuntime& rt) {
 
     rt.snapshot_fixed_to(buf->data());
     entries_.push_back({pos, ++clock_, std::move(buf)});
+    sync_ram_telemetry();
     return true;
 }
 
@@ -249,7 +260,10 @@ bool SessionStore::park_branch_payload(std::int32_t pos, std::span<const std::in
             if (it->id == protect_branch_id) continue;
             if (victim == branches_.end() || it->last_use < victim->last_use) victim = it;
         }
-        if (victim == branches_.end()) return false;
+        if (victim == branches_.end()) {
+            sync_ram_telemetry();
+            return false;
+        }
         branch_bytes_ -= victim->data ? victim->data->size() : 0;
         branches_.erase(victim);
     }
@@ -262,6 +276,7 @@ bool SessionStore::park_branch_payload(std::int32_t pos, std::span<const std::in
     br.data = std::move(payload);
     branch_bytes_ += nb;
     branches_.push_back(std::move(br));
+    sync_ram_telemetry();
     return true;
 }
 

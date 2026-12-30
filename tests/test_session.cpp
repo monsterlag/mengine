@@ -100,7 +100,9 @@ void test_async_disk_pruning_fork_and_lru() {
 
     {
         SessionStore store(4, 4096ULL, 4);
+        expect(store.disk_max_bytes() == 0ULL, "disk_max_bytes 0 before enable");
         store.enable_disk_cache(cfg);
+        expect(store.disk_max_bytes() == cfg.max_bytes, "disk_max_bytes matches cfg");
         expect(!fs::exists(tmp / "kv_deadbeef_1024.mekv.tmp"), "stale .mekv.tmp removed on start");
 
         auto a0           = make_seq(2000, 100);

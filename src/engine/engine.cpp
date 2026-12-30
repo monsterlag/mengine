@@ -1024,9 +1024,16 @@ MemorySummary Engine::memory_summary() const {
                                   : 0;
     ms.state_bytes          = impl_->runtime_->state().mapped_bytes();
     ms.workspace_bytes      = impl_->runtime_->workspace().bytes();
-    ms.host_pinned_bytes    = impl_->sessions_->pinned_bytes();
-    ms.snapshot_slots       = impl_->sessions_->slots();
-    ms.snapshot_occupied    = impl_->sessions_->occupied();
+    ms.host_pinned_bytes       = impl_->sessions_->pinned_bytes();
+    ms.snapshot_slots          = impl_->sessions_->slots();
+    ms.snapshot_occupied       = impl_->sessions_->occupied();
+    ms.ram_branch_budget_bytes = impl_->sessions_->branch_budget_bytes();
+    ms.ram_branch_bytes        = impl_->sessions_->branch_bytes();
+    ms.ram_branch_max          = static_cast<std::uint32_t>(impl_->sessions_->max_branches());
+    ms.ram_branch_count        = static_cast<std::uint32_t>(impl_->sessions_->branch_count());
+    ms.disk_kv_max_bytes       = impl_->sessions_->disk_max_bytes();
+    ms.disk_kv_bytes           = impl_->sessions_->disk_bytes();
+    ms.disk_kv_entries         = static_cast<std::uint32_t>(impl_->sessions_->disk_entry_count());
     return ms;
 }
 
