@@ -169,6 +169,7 @@ struct ExecutionOptions {
     SamplingOverrides sampling;
     std::uint32_t requested_output_tokens = 0;
     bool allow_prefix_reuse               = true;
+    bool allow_disk_kv_cache              = true;
     ThinkingControlOptions thinking;
 };
 

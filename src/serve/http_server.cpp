@@ -92,6 +92,14 @@ std::string anthropic_stop_reason(FinishReason fr, bool has_tool_calls) {
     return "end_turn";
 }
 
+bool parse_kv_disk_cache_flag(const json& body) {
+    if (!body.contains("kv_disk_cache") || body["kv_disk_cache"].is_null()) return true;
+    if (!body["kv_disk_cache"].is_boolean()) {
+        throw RequestError(RequestErrorKind::InvalidRequest, "kv_disk_cache must be a boolean");
+    }
+    return body["kv_disk_cache"].get<bool>();
+}
+
 bool is_tool_choice_none(const json& body) {
     if (!body.contains("tool_choice")) return false;
     const auto& tc = body["tool_choice"];
@@ -303,6 +311,7 @@ ParsedOpenAiReq parse_openai_chat_request(const json& body, const ServeOptions& 
         }
     }
 
+    req.options.execution.allow_disk_kv_cache = parse_kv_disk_cache_flag(body);
     return req;
 }
 
@@ -521,6 +530,8 @@ ParsedAnthropicReq parse_anthropic_request(const json& body, const ServeOptions&
             if (s.is_string()) req.options.stop.strings.push_back(StopString{s.get<std::string>()});
         }
     }
+
+    req.options.execution.allow_disk_kv_cache = parse_kv_disk_cache_flag(body);
     return req;
 }
 

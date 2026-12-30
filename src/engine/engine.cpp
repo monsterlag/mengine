@@ -368,6 +368,7 @@ public:
     bool stopping_                = false;
     bool active_request_          = false;
     bool last_allow_reuse_        = false;
+    bool last_allow_disk_kv_      = false;
     std::int32_t last_prompt_len_ = 0;
     std::thread worker_;
 
@@ -385,7 +386,7 @@ public:
                     lk.unlock();
                     const std::int32_t snap_pos =
                         last_prompt_len_ >= 1024 ? last_prompt_len_ : runtime_->position();
-                    if (last_allow_reuse_ && sessions_->disk_cache_enabled() && snap_pos >= 1024) {
+                    if (last_allow_disk_kv_ && sessions_->disk_cache_enabled() && snap_pos >= 1024) {
                         sessions_->save_disk_branch(*runtime_, live_key_seq_, /*min_delta_tokens=*/0,
                                                     snap_pos);
                     }
@@ -422,7 +423,7 @@ public:
             // Snapshotting at `last_prompt_len_` uses the fixed rings captured at end of prefill
             // plus append-only global KV [0..last_prompt_len_), guaranteeing a 100% prefix match
             // on the next turn even when the model emitted thinking tokens that the client strips.
-            if (completed && !has_queued && last_allow_reuse_ && sessions_->disk_cache_enabled() &&
+            if (completed && !has_queued && last_allow_disk_kv_ && sessions_->disk_cache_enabled() &&
                 last_prompt_len_ >= 1024) {
                 sessions_->save_disk_branch(*runtime_, live_key_seq_, engine::kDiskCheckpointInterval,
                                             last_prompt_len_);
@@ -525,7 +526,7 @@ public:
                 if (park_pos >= 256 && live_lcp < std::size_t(park_pos) / 2) {
                     sessions_->park_branch(*runtime_, live_key_seq_,
                                            ram_match ? ram_match->id : 0, park_pos);
-                    if (last_allow_reuse_ && sessions_->disk_cache_enabled() && park_pos >= 1024) {
+                    if (last_allow_disk_kv_ && sessions_->disk_cache_enabled() && park_pos >= 1024) {
                         sessions_->save_disk_branch(*runtime_, live_key_seq_, /*min_delta_tokens=*/0,
                                                     park_pos);
                     }
@@ -543,7 +544,8 @@ public:
             }
         }
 
-        last_prompt_len_ = 0;
+        last_prompt_len_    = 0;
+        last_allow_disk_kv_ = false;
         if (reused == 0) {
             runtime_->reset();
             sessions_->clear();
@@ -621,8 +623,9 @@ public:
         live_seq_.assign(ptoks.begin(), ptoks.end());
         live_key_seq_.assign(pkeys.begin(), pkeys.end());
 
-        last_allow_reuse_ = allow_reuse;
-        last_prompt_len_  = prompt_len;
+        last_allow_reuse_   = allow_reuse;
+        last_allow_disk_kv_ = allow_reuse && req.options.execution.allow_disk_kv_cache;
+        last_prompt_len_    = prompt_len;
         // Snapshot fixed ring state at end of prompt for fast linear rollback & prompt-boundary
         // RAM/disk persistence (disk I/O runs asynchronously off the TTFT hot path).
         if (prompt_len >= 256) {
