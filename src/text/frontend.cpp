@@ -41,7 +41,7 @@ TextFrontend TextFrontend::load(const std::filesystem::path& model_dir,
 }
 
 PreparedText TextFrontend::prepare(const PromptInput& input,
-                                   const PreparationControl& control) const {
+                                   const PreparationControl& control, bool allow_vision) const {
     const auto t0 = std::chrono::steady_clock::now();
     auto cp       = [&]() { check_control(control); };
     cp();
@@ -54,6 +54,11 @@ PreparedText TextFrontend::prepare(const PromptInput& input,
                 image_urls.push_back(p.image_url);
             }
         }
+    }
+    if (!image_urls.empty() && !allow_vision) {
+        throw RequestError(RequestErrorKind::InvalidRequest,
+                           "vision encoder is disabled or unavailable in this checkpoint "
+                           "(restart without --no-vision)");
     }
 
     const TemplateOutput rendered = chat_template_.render(input, cp);
@@ -141,6 +146,62 @@ PreparedText TextFrontend::prepare(const PromptInput& input,
     out.tool_schemas                = build_tool_schema_map(input.options.tool_jsons);
     out.allow_prefix_reuse          = true;
     return out;
+}
+
+std::uint32_t TextFrontend::count_tokens(const PromptInput& input,
+                                         const PreparationControl& control,
+                                         bool allow_vision) const {
+    auto cp = [&]() { check_control(control); };
+    cp();
+
+    std::vector<std::string_view> image_urls;
+    for (const auto& m : input.messages) {
+        for (const auto& p : m.parts) {
+            if (p.kind == MessagePart::Kind::ImageUrl) {
+                image_urls.push_back(p.image_url);
+            }
+        }
+    }
+    if (!image_urls.empty() && !allow_vision) {
+        throw RequestError(RequestErrorKind::InvalidRequest,
+                           "vision encoder is disabled or unavailable in this checkpoint "
+                           "(restart without --no-vision)");
+    }
+
+    const TemplateOutput rendered  = chat_template_.render(input, cp);
+    const std::vector<TokenId> ids =
+        tokenizer_.encode(rendered.text, /*recognize_special=*/true, rendered.literal_spans, cp);
+
+    if (image_urls.empty()) {
+        return static_cast<std::uint32_t>(ids.size());
+    }
+
+    std::size_t placeholders = 0;
+    for (const TokenId id : ids) {
+        if (id == dims::kImageToken) ++placeholders;
+    }
+    if (placeholders != image_urls.size()) {
+        throw RequestError(RequestErrorKind::InvalidRequest,
+                           placeholders > image_urls.size()
+                               ? "template emitted more image placeholders than attached images"
+                               : "attached image count does not match template image placeholders");
+    }
+
+    // Each placeholder <|patch|> expands to <|image_start|> + N*<|patch|> + <|image_end|> (+N+1 net).
+    std::size_t total = ids.size();
+    for (std::string_view url : image_urls) {
+        cp();
+        try {
+            const std::int32_t ntok = count_image_tokens_url(url);
+            total += static_cast<std::size_t>(ntok) + 1U;
+        } catch (const RequestError&) {
+            throw;
+        } catch (const std::exception& e) {
+            throw RequestError(RequestErrorKind::InvalidRequest,
+                               std::string("invalid image input: ") + e.what());
+        }
+    }
+    return static_cast<std::uint32_t>(total);
 }
 
 PreparedText TextFrontend::prepare_tokens(std::vector<TokenId> token_ids,

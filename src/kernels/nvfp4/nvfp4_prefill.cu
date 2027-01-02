@@ -54,26 +54,31 @@ __device__ __forceinline__ unsigned smem_addr(const void* ptr) {
 __device__ __forceinline__ void cp_async16(void* dst, const void* src, int src_bytes = 16) {
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
                  :
-                 : "r"(smem_addr(dst)), "l"(src), "r"(src_bytes));
+                 : "r"(smem_addr(dst)), "l"(src), "r"(src_bytes)
+                 : "memory");
 }
 
 __device__ __forceinline__ void cp_async8(void* dst, const void* src, int src_bytes = 8) {
     asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;\n"
                  :
-                 : "r"(smem_addr(dst)), "l"(src), "r"(src_bytes));
+                 : "r"(smem_addr(dst)), "l"(src), "r"(src_bytes)
+                 : "memory");
 }
 
 __device__ __forceinline__ void cp_async4(void* dst, const void* src, int src_bytes = 4) {
     asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n"
                  :
-                 : "r"(smem_addr(dst)), "l"(src), "r"(src_bytes));
+                 : "r"(smem_addr(dst)), "l"(src), "r"(src_bytes)
+                 : "memory");
 }
 
-__device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n"); }
+__device__ __forceinline__ void cp_commit() {
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+}
 
 template <int Groups>
 __device__ __forceinline__ void cp_wait() {
-    asm volatile("cp.async.wait_group %0;\n" : : "n"(Groups));
+    asm volatile("cp.async.wait_group %0;\n" : : "n"(Groups) : "memory");
 }
 
 __device__ __forceinline__ float bf_lo(std::uint32_t u) { return __uint_as_float(u << 16); }

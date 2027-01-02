@@ -12,6 +12,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -181,14 +182,98 @@ void test_patchify_layout() {
     check(r_bl < r_tr - 1.0f, "raster order: bottom-left R < top-right R");
 }
 
+void test_header_only_image_token_counting() {
+    // 1. BMP header-only count must match full process_image_bytes() count.
+    auto bmp = make_bmp(84, 56, 255, 128, 0, /*gradient=*/false);
+    const std::int32_t n_bmp = mengine::text::count_image_tokens_bytes(bmp.data(), bmp.size());
+    check(n_bmp == 6, "header-only BMP 84x56 == 6 tokens");
+    const std::string uri = to_base64_data_uri(bmp);
+    check(mengine::text::count_image_tokens_url(uri) == 6, "header-only data URI BMP == 6 tokens");
+
+    auto put32 = [](std::vector<std::uint8_t>& b, std::size_t off, std::uint32_t v) {
+        b[off]     = static_cast<std::uint8_t>(v & 0xffu);
+        b[off + 1] = static_cast<std::uint8_t>((v >> 8) & 0xffu);
+        b[off + 2] = static_cast<std::uint8_t>((v >> 16) & 0xffu);
+        b[off + 3] = static_cast<std::uint8_t>((v >> 24) & 0xffu);
+    };
+
+    // 2. Minimal VP8L WebP header (280x280 -> 10*10 = 100 tokens).
+    {
+        std::vector<std::uint8_t> webp(26, 0);
+        std::memcpy(webp.data(), "RIFF", 4);
+        put32(webp, 4, 18); // 4 ("WEBP") + 8 ("VP8L"+len) + 6 payload
+        std::memcpy(webp.data() + 8, "WEBP", 4);
+        std::memcpy(webp.data() + 12, "VP8L", 4);
+        put32(webp, 16, 6);
+        webp[20] = 0x2f;
+        const std::uint32_t bits = (280u - 1u) | ((280u - 1u) << 14);
+        put32(webp, 21, bits);
+        check(mengine::text::count_image_tokens_bytes(webp.data(), webp.size()) == 100,
+              "header-only VP8L WebP 280x280 == 100 tokens");
+    }
+
+    // 3. Minimal VP8X still WebP (84x56 -> 6 tokens) with trailing VP8L chunk.
+    {
+        std::vector<std::uint8_t> webp(44, 0);
+        std::memcpy(webp.data(), "RIFF", 4);
+        put32(webp, 4, 36);
+        std::memcpy(webp.data() + 8, "WEBP", 4);
+        std::memcpy(webp.data() + 12, "VP8X", 4);
+        put32(webp, 16, 10);
+        webp[20] = 0x00; // still image (no ANIM bit)
+        // canvas width-1 = 83, height-1 = 55 (24-bit LE)
+        webp[24] = 83;
+        webp[27] = 55;
+        std::memcpy(webp.data() + 30, "VP8L", 4);
+        put32(webp, 34, 6);
+        webp[38] = 0x2f;
+        check(mengine::text::count_image_tokens_bytes(webp.data(), webp.size()) == 6,
+              "header-only VP8X still WebP 84x56 == 6 tokens");
+
+        // Animated VP8X (ANIM flag 0x02) must be rejected.
+        webp[20] = 0x02;
+        bool rejected_anim = false;
+        try {
+            (void)mengine::text::count_image_tokens_bytes(webp.data(), webp.size());
+        } catch (const std::invalid_argument&) {
+            rejected_anim = true;
+        }
+        check(rejected_anim, "animated VP8X WebP rejected");
+
+        // Frameless VP8X (no VP8/VP8L chunk) must be rejected.
+        std::vector<std::uint8_t> frameless(30, 0);
+        std::memcpy(frameless.data(), "RIFF", 4);
+        put32(frameless, 4, 22);
+        std::memcpy(frameless.data() + 8, "WEBP", 4);
+        std::memcpy(frameless.data() + 12, "VP8X", 4);
+        put32(frameless, 16, 10);
+        frameless[24] = 83;
+        frameless[27] = 55;
+        bool rejected_frameless = false;
+        try {
+            (void)mengine::text::count_image_tokens_bytes(frameless.data(), frameless.size());
+        } catch (const std::invalid_argument&) {
+            rejected_frameless = true;
+        }
+        check(rejected_frameless, "frameless VP8X WebP rejected");
+    }
+}
+
 void test_frontend_vision_prefix_keys() {
     // Only runs if a local Muse Glimmer checkpoint is available (for tokenizer + chat_template).
     std::filesystem::path model_dir;
-    for (const char* cand : {"/mnt/data/muse-glimmer-1.5/model-abliterated",
-                             "/mnt/data/muse-glimmer-1.5/model"}) {
-        if (std::filesystem::exists(std::filesystem::path(cand) / "tokenizer.json")) {
-            model_dir = cand;
-            break;
+    if (const char* env = std::getenv("MENGINE_MODEL_DIR"); env && *env) {
+        if (std::filesystem::exists(std::filesystem::path(env) / "tokenizer.json")) {
+            model_dir = env;
+        }
+    }
+    if (model_dir.empty()) {
+        for (const char* cand : {"/mnt/data/muse-glimmer-1.5/model-abliterated",
+                                 "/mnt/data/muse-glimmer-1.5/model"}) {
+            if (std::filesystem::exists(std::filesystem::path(cand) / "tokenizer.json")) {
+                model_dir = cand;
+                break;
+            }
         }
     }
     if (model_dir.empty()) {
@@ -241,6 +326,41 @@ void test_frontend_vision_prefix_keys() {
           "different images of identical size produce DIFFERENT cache_key_ids");
     check(p_red1.cache_key_ids[std::size_t(off)] != p_blue.cache_key_ids[std::size_t(off)],
           "divergence occurs at very first patch token");
+
+    // Lightweight count_tokens must match full prepare() exactly, and allow_vision=false must
+    // reject before decoding even malformed image payloads.
+    {
+        mengine::PromptInput in;
+        mengine::ChatMessage um{.role = mengine::ChatRole::User};
+        um.parts.push_back({mengine::MessagePart::Kind::ImageUrl, {}, uri_red});
+        um.parts.push_back({mengine::MessagePart::Kind::Text, "What color is this?", {}});
+        in.messages.push_back(std::move(um));
+        check(fe.count_tokens(in) == p_red1.summary.prompt_tokens,
+              "lightweight count_tokens matches prepare().summary.prompt_tokens");
+
+        mengine::PromptInput bad;
+        mengine::ChatMessage bm{.role = mengine::ChatRole::User};
+        bm.parts.push_back(
+            {mengine::MessagePart::Kind::ImageUrl, {}, "data:image/png;base64,not-valid"});
+        bad.messages.push_back(std::move(bm));
+        bool prep_rejected = false;
+        try {
+            (void)fe.prepare(bad, {}, /*allow_vision=*/false);
+        } catch (const mengine::RequestError& e) {
+            prep_rejected = (e.kind() == mengine::RequestErrorKind::InvalidRequest &&
+                             std::string(e.what()).find("--no-vision") != std::string::npos);
+        }
+        check(prep_rejected, "prepare(allow_vision=false) rejects before image decode");
+
+        bool count_rejected = false;
+        try {
+            (void)fe.count_tokens(bad, {}, /*allow_vision=*/false);
+        } catch (const mengine::RequestError& e) {
+            count_rejected = (e.kind() == mengine::RequestErrorKind::InvalidRequest &&
+                              std::string(e.what()).find("--no-vision") != std::string::npos);
+        }
+        check(count_rejected, "count_tokens(allow_vision=false) rejects before image decode");
+    }
 }
 
 int dump_vision_embeddings(const std::filesystem::path& model_dir,
@@ -324,6 +444,7 @@ int main(int argc, char** argv) {
 
         test_smart_resize();
         test_patchify_layout();
+        test_header_only_image_token_counting();
         test_frontend_vision_prefix_keys();
         if (g_failures > 0) {
             std::cerr << g_failures << " vision test(s) FAILED\n";

@@ -71,13 +71,16 @@ public:
     };
 
     struct DiskEntry {
-        std::uint64_t id             = 0;
+        std::uint64_t id               = 0;
         std::filesystem::path path;
-        std::int32_t position        = 0;
-        std::uint64_t prefix_hash    = 0;
-        std::uint64_t snapshot_bytes = 0;
-        std::uint64_t file_bytes     = 0;
-        std::uint64_t last_use       = 0;
+        std::int32_t position          = 0;
+        std::uint32_t header_bytes     = 0;
+        std::uint64_t prefix_hash      = 0;
+        std::uint64_t payload_checksum = 0;
+        bool has_checksum              = false;
+        std::uint64_t snapshot_bytes   = 0;
+        std::uint64_t file_bytes       = 0;
+        std::uint64_t last_use         = 0;
         std::vector<std::int32_t> tokens;
     };
 
@@ -92,6 +95,8 @@ public:
     bool enqueue_disk_payload(std::int32_t pos, std::span<const std::int32_t> seq,
                               std::shared_ptr<const std::vector<std::uint8_t>> payload,
                               std::int32_t min_delta_tokens = 0);
+    bool read_disk_payload(std::uint64_t disk_id, std::vector<std::uint8_t>& out_payload,
+                           std::int32_t& out_pos);
     std::int32_t restore_disk(model::ModelRuntime& rt, std::uint64_t disk_id);
     void flush_disk_writes();
 

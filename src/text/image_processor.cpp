@@ -138,6 +138,108 @@ bool is_webp(const std::uint8_t* data, std::size_t size) noexcept {
     return size >= 12 && std::memcmp(data, "RIFF", 4) == 0 && std::memcmp(data + 8, "WEBP", 4) == 0;
 }
 
+std::uint16_t read_le16(const std::uint8_t* p) noexcept {
+    return static_cast<std::uint16_t>(p[0]) | (static_cast<std::uint16_t>(p[1]) << 8);
+}
+
+std::uint32_t read_le24(const std::uint8_t* p) noexcept {
+    return static_cast<std::uint32_t>(p[0]) | (static_cast<std::uint32_t>(p[1]) << 8) |
+           (static_cast<std::uint32_t>(p[2]) << 16);
+}
+
+std::uint32_t read_le32(const std::uint8_t* p) noexcept {
+    return static_cast<std::uint32_t>(p[0]) | (static_cast<std::uint32_t>(p[1]) << 8) |
+           (static_cast<std::uint32_t>(p[2]) << 16) | (static_cast<std::uint32_t>(p[3]) << 24);
+}
+
+// Header-only WebP container probe (VP8, VP8L, VP8X). Rejects animated or frameless containers.
+void probe_webp_dimensions(const std::uint8_t* data, std::size_t size, std::int32_t& out_w,
+                           std::int32_t& out_h) {
+    if (size < 20) {
+        throw std::invalid_argument("truncated WebP header");
+    }
+    const std::uint32_t riff_len = read_le32(data + 4);
+    if (riff_len < 12 || std::size_t(riff_len) + 8 > size) {
+        throw std::invalid_argument("truncated WebP RIFF container");
+    }
+    const std::size_t riff_end = std::size_t(riff_len) + 8;
+    const std::uint8_t* c0     = data + 12;
+    const std::uint32_t c0_len = read_le32(c0 + 4);
+    if (20 + std::size_t(c0_len) > riff_end) {
+        throw std::invalid_argument("truncated WebP primary chunk");
+    }
+
+    if (std::memcmp(c0, "VP8 ", 4) == 0) {
+        if (c0_len < 10) throw std::invalid_argument("truncated VP8 chunk");
+        const std::uint8_t* p = c0 + 8;
+        if ((p[0] & 1u) != 0 || p[3] != 0x9du || p[4] != 0x01u || p[5] != 0x2au) {
+            throw std::invalid_argument("invalid VP8 keyframe header");
+        }
+        out_w = static_cast<std::int32_t>(read_le16(p + 6) & 0x3fffu);
+        out_h = static_cast<std::int32_t>(read_le16(p + 8) & 0x3fffu);
+    } else if (std::memcmp(c0, "VP8L", 4) == 0) {
+        if (c0_len < 5) throw std::invalid_argument("truncated VP8L chunk");
+        const std::uint8_t* p = c0 + 8;
+        if (p[0] != 0x2fu) throw std::invalid_argument("invalid VP8L signature");
+        const std::uint32_t bits = read_le32(p + 1);
+        out_w                    = static_cast<std::int32_t>((bits & 0x3fffu) + 1u);
+        out_h                    = static_cast<std::int32_t>(((bits >> 14) & 0x3fffu) + 1u);
+    } else if (std::memcmp(c0, "VP8X", 4) == 0) {
+        if (c0_len < 10) throw std::invalid_argument("truncated VP8X chunk");
+        const std::uint8_t* p = c0 + 8;
+        if ((p[0] & 0x02u) != 0) {
+            throw std::invalid_argument("animated WebP images are not supported");
+        }
+        out_w = static_cast<std::int32_t>(read_le24(p + 4) + 1u);
+        out_h = static_cast<std::int32_t>(read_le24(p + 7) + 1u);
+        // Verify container actually holds a still image bitstream chunk (VP8 or VP8L).
+        bool has_frame = false;
+        std::size_t off = 20 + std::size_t(c0_len) + (std::size_t(c0_len) & 1u);
+        while (off + 8 <= riff_end) {
+            const std::uint32_t clen = read_le32(data + off + 4);
+            const std::size_t next   = off + 8 + std::size_t(clen) + (std::size_t(clen) & 1u);
+            if (off + 8 + std::size_t(clen) > riff_end || next <= off) break;
+            if (std::memcmp(data + off, "VP8 ", 4) == 0 ||
+                std::memcmp(data + off, "VP8L", 4) == 0) {
+                has_frame = true;
+                break;
+            }
+            off = next;
+        }
+        if (!has_frame) {
+            throw std::invalid_argument("VP8X WebP container has no still image frame");
+        }
+    } else {
+        throw std::invalid_argument("unsupported WebP chunk type");
+    }
+
+    if (out_w <= 0 || out_h <= 0) {
+        throw std::invalid_argument("invalid WebP image dimensions");
+    }
+}
+
+void probe_image_dimensions(const std::uint8_t* data, std::size_t size, std::int32_t& out_w,
+                            std::int32_t& out_h) {
+    if (!data || size == 0) {
+        throw std::invalid_argument("empty image bytes");
+    }
+    if (is_webp(data, size)) {
+        probe_webp_dimensions(data, size, out_w, out_h);
+        return;
+    }
+    if (size > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+        throw std::invalid_argument("image exceeds maximum size limit");
+    }
+    int w = 0, h = 0, comp = 0;
+    if (!stbi_info_from_memory(data, static_cast<int>(size), &w, &h, &comp) || w <= 0 || h <= 0) {
+        const char* reason = stbi_failure_reason();
+        throw std::invalid_argument(std::string("failed to inspect image header: ") +
+                                    (reason ? reason : "unknown error"));
+    }
+    out_w = w;
+    out_h = h;
+}
+
 struct DecodedRgb {
     std::int32_t width  = 0;
     std::int32_t height = 0;
@@ -516,7 +618,7 @@ ProcessedImage process_image_bytes(const std::uint8_t* data, std::size_t size,
     return out;
 }
 
-ProcessedImage process_image_url(std::string_view url, const ImageProcessOptions& options) {
+std::vector<std::uint8_t> decode_image_data_uri(std::string_view url, std::size_t max_bytes) {
     if (url.empty()) {
         throw std::invalid_argument("image_url must not be empty");
     }
@@ -529,12 +631,29 @@ ProcessedImage process_image_url(std::string_view url, const ImageProcessOptions
         if (header.find(";base64") == std::string_view::npos) {
             throw std::invalid_argument("only base64-encoded image data URIs are supported");
         }
-        const std::vector<std::uint8_t> bytes =
-            base64_decode(url.substr(comma + 1), options.max_encoded_bytes);
-        return process_image_bytes(bytes.data(), bytes.size(), options);
+        return base64_decode(url.substr(comma + 1), max_bytes);
     }
     throw std::invalid_argument(
         "unsupported image URL scheme (expected data:image/...;base64,...)");
+}
+
+ProcessedImage process_image_url(std::string_view url, const ImageProcessOptions& options) {
+    const std::vector<std::uint8_t> bytes = decode_image_data_uri(url, options.max_encoded_bytes);
+    return process_image_bytes(bytes.data(), bytes.size(), options);
+}
+
+std::int32_t count_image_tokens_bytes(const std::uint8_t* data, std::size_t size,
+                                      const ImageProcessOptions& options) {
+    std::int32_t w = 0, h = 0;
+    probe_image_dimensions(data, size, w, h);
+    const std::int32_t factor = options.patch_size * options.merge_size;
+    const ResizedDims dims    = smart_resize(h, w, factor, options.max_image_tokens);
+    return (dims.height / factor) * (dims.width / factor);
+}
+
+std::int32_t count_image_tokens_url(std::string_view url, const ImageProcessOptions& options) {
+    const std::vector<std::uint8_t> bytes = decode_image_data_uri(url, options.max_encoded_bytes);
+    return count_image_tokens_bytes(bytes.data(), bytes.size(), options);
 }
 
 std::string load_image_file_as_data_uri(const std::filesystem::path& path, std::size_t max_bytes) {

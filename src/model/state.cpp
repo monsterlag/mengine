@@ -240,6 +240,7 @@ struct ModelState::VmmBacking {
         const VmmApi& api = VmmApi::get();
         std::vector<Mapping> added;
         std::vector<std::pair<std::size_t, std::size_t>> added_runs;
+        bool did_zero = false;
         try {
             const std::size_t n = chunk_mapped.size();
             std::size_t c       = 0;
@@ -274,7 +275,12 @@ struct ModelState::VmmBacking {
                 }
                 if (zero_mapped) {
                     CUDA_CHECK(cudaMemset(reinterpret_cast<void*>(ptr), 0, run_bytes));
+                    did_zero = true;
                 }
+            }
+            if (did_zero) {
+                // Settle legacy default stream before consumers run on non-blocking streams.
+                CUDA_CHECK(cudaStreamSynchronize(nullptr));
             }
         } catch (...) {
             for (const Mapping& m : added) {

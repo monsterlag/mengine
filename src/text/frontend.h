@@ -39,7 +39,13 @@ public:
                              const std::filesystem::path& chat_template_override = {});
 
     [[nodiscard]] PreparedText prepare(const PromptInput& input,
-                                       const PreparationControl& control = {}) const;
+                                       const PreparationControl& control = {},
+                                       bool allow_vision                 = true) const;
+
+    // Lightweight token count: inspects image headers without full pixel decode or patchification.
+    [[nodiscard]] std::uint32_t count_tokens(const PromptInput& input,
+                                             const PreparationControl& control = {},
+                                             bool allow_vision                 = true) const;
 
     [[nodiscard]] PreparedText prepare_tokens(std::vector<TokenId> token_ids,
                                               bool allow_prefix_reuse = true) const;

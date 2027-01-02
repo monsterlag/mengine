@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -187,11 +188,140 @@ void test_async_disk_pruning_fork_and_lru() {
     std::cout << "PASS test_async_disk_pruning_fork_and_lru\n";
 }
 
+void test_disk_checksum_v1_compat_and_corrupt_recovery() {
+    const fs::path tmp = fs::temp_directory_path() / "mengine_test_session_kv_integrity";
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+    fs::create_directories(tmp, ec);
+
+    SessionStore::DiskCacheConfig cfg{};
+    cfg.dir         = tmp;
+    cfg.max_bytes   = 64ULL << 20;
+    cfg.fingerprint = 0xfeedfacecafebeefULL;
+    cfg.kv_format   = 2;
+    cfg.dflash      = 1;
+    cfg.max_context = 65536;
+
+    auto seq = make_seq(2000, 42);
+    auto q   = seq;
+    q.push_back(99999);
+
+    // 1. V2 write -> exact read_disk_payload -> bit-flip corruption -> auto-evict + unlink.
+    {
+        SessionStore store(4, 4096ULL, 4);
+        store.enable_disk_cache(cfg);
+        auto payload = make_payload(4096, 0x5a);
+        expect(store.enqueue_disk_payload(2000, seq, payload, 0), "enqueue v2 payload");
+        store.flush_disk_writes();
+        expect(store.disk_entry_count() == 1, "1 v2 entry written");
+
+        auto hit = store.find_best_disk(q);
+        expect(hit.has_value() && hit->position == 2000, "v2 match found");
+
+        std::vector<std::uint8_t> loaded;
+        std::int32_t loaded_pos = 0;
+        expect(store.read_disk_payload(hit->id, loaded, loaded_pos), "v2 checksum read ok");
+        expect(loaded_pos == 2000 && loaded == *payload, "v2 payload byte-identical");
+
+        // Locate the written .mekv file and corrupt its last payload byte.
+        fs::path mekv_path;
+        for (const auto& e : fs::directory_iterator(tmp)) {
+            if (e.path().extension() == ".mekv") mekv_path = e.path();
+        }
+        expect(!mekv_path.empty(), "located v2 .mekv file");
+        {
+            std::fstream io(mekv_path, std::ios::binary | std::ios::in | std::ios::out);
+            io.seekg(-1, std::ios::end);
+            char b = 0;
+            io.read(&b, 1);
+            b ^= 0x01;
+            io.seekp(-1, std::ios::end);
+            io.write(&b, 1);
+            io.flush();
+        }
+
+        // Corrupt read must fail, evict entry, drop bytes to 0, and remove file from disk.
+        expect(!store.read_disk_payload(hit->id, loaded, loaded_pos), "corrupt v2 rejected");
+        expect(store.disk_entry_count() == 0 && store.disk_bytes() == 0,
+               "corrupt v2 evicted from index");
+        expect(!fs::exists(mekv_path), "corrupt v2 file unlinked from disk");
+        expect(!store.find_best_disk(q).has_value(), "corrupt v2 no longer matches");
+    }
+
+    // 2. Startup scan: valid v1 .mekv stays compatible; truncated matching .mekv is unlinked.
+    {
+        struct LegacyV1Header {
+            char magic[8];
+            std::uint32_t version;
+            std::uint32_t flags;
+            std::uint64_t fingerprint;
+            std::int32_t position;
+            std::int32_t max_context;
+            std::uint64_t prefix_hash;
+            std::uint64_t payload_bytes;
+            std::uint64_t num_tokens;
+        };
+        std::uint64_t ph = 14695981039346656037ULL;
+        for (std::int32_t t : seq) {
+            ph ^= static_cast<std::uint64_t>(static_cast<std::uint32_t>(t));
+            ph *= 1099511628211ULL;
+        }
+        const std::vector<std::uint8_t> v1_payload(1024, 0x3c);
+        LegacyV1Header hdr{};
+        std::memcpy(hdr.magic, "MEKV0001", 8);
+        hdr.version       = 1;
+        hdr.flags         = (std::uint32_t(cfg.kv_format) & 0xffu) | ((std::uint32_t(cfg.dflash) & 1u) << 8);
+        hdr.fingerprint   = cfg.fingerprint;
+        hdr.position      = 2000;
+        hdr.max_context   = cfg.max_context;
+        hdr.prefix_hash   = ph;
+        hdr.payload_bytes = v1_payload.size();
+        hdr.num_tokens    = seq.size();
+
+        const fs::path v1_path = tmp / "kv_legacy_v1_2000.mekv";
+        {
+            std::ofstream out(v1_path, std::ios::binary | std::ios::trunc);
+            out.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
+            out.write(reinterpret_cast<const char*>(seq.data()),
+                      std::streamsize(seq.size() * sizeof(std::int32_t)));
+            out.write(reinterpret_cast<const char*>(v1_payload.data()),
+                      std::streamsize(v1_payload.size()));
+        }
+
+        const fs::path trunc_path = tmp / "kv_truncated_2000.mekv";
+        {
+            std::ofstream out(trunc_path, std::ios::binary | std::ios::trunc);
+            out.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
+            out.write(reinterpret_cast<const char*>(seq.data()),
+                      std::streamsize(seq.size() * sizeof(std::int32_t)));
+            // Truncated: write only 16 of 1024 payload bytes.
+            out.write(reinterpret_cast<const char*>(v1_payload.data()), 16);
+        }
+
+        SessionStore reloaded(4, 4096ULL, 4);
+        reloaded.enable_disk_cache(cfg);
+        expect(!fs::exists(trunc_path), "truncated .mekv removed on startup scan");
+        expect(fs::exists(v1_path) && reloaded.disk_entry_count() == 1,
+               "valid legacy v1 .mekv preserved on startup scan");
+        auto hit = reloaded.find_best_disk(q);
+        expect(hit.has_value() && hit->position == 2000, "legacy v1 entry matched");
+        std::vector<std::uint8_t> loaded;
+        std::int32_t loaded_pos = 0;
+        expect(reloaded.read_disk_payload(hit->id, loaded, loaded_pos) && loaded_pos == 2000 &&
+                   loaded == v1_payload,
+               "legacy v1 payload restored intact");
+    }
+
+    fs::remove_all(tmp, ec);
+    std::cout << "PASS test_disk_checksum_v1_compat_and_corrupt_recovery\n";
+}
+
 } // namespace
 
 int main() {
     test_ram_branch_budget_and_ancestor_dedupe();
     test_async_disk_pruning_fork_and_lru();
+    test_disk_checksum_v1_compat_and_corrupt_recovery();
     if (g_fail > 0) {
         std::cerr << g_fail << " session test failure(s)\n";
         return 1;

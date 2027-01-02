@@ -45,11 +45,13 @@ __device__ __forceinline__ void cp_async(void* smem_dst, const void* gmem_src) {
         static_assert(Bytes == 16, "cp.async.cg requires a 16-byte copy");
         asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
                      :
-                     : "r"(smem_addr(smem_dst)), "l"(gmem_src));
+                     : "r"(smem_addr(smem_dst)), "l"(gmem_src)
+                     : "memory");
     } else {
         asm volatile("cp.async.ca.shared.global [%0], [%1], %2;\n"
                      :
-                     : "r"(smem_addr(smem_dst)), "l"(gmem_src), "n"(Bytes));
+                     : "r"(smem_addr(smem_dst)), "l"(gmem_src), "n"(Bytes)
+                     : "memory");
     }
 }
 
@@ -62,11 +64,13 @@ __device__ __forceinline__ void cp_async_zfill(void* smem_dst, const void* gmem_
         static_assert(Bytes == 16, "cp.async.cg requires a 16-byte copy");
         asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
                      :
-                     : "r"(smem_addr(smem_dst)), "l"(gmem_src), "r"(src_bytes));
+                     : "r"(smem_addr(smem_dst)), "l"(gmem_src), "r"(src_bytes)
+                     : "memory");
     } else {
         asm volatile("cp.async.ca.shared.global [%0], [%1], %2, %3;\n"
                      :
-                     : "r"(smem_addr(smem_dst)), "l"(gmem_src), "n"(Bytes), "r"(src_bytes));
+                     : "r"(smem_addr(smem_dst)), "l"(gmem_src), "n"(Bytes), "r"(src_bytes)
+                     : "memory");
     }
 }
 
@@ -92,7 +96,8 @@ __device__ __forceinline__ void cp_async_cg_policy(void* smem_dst, const void* g
 #if __CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 4)
     asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;\n"
                  :
-                 : "r"(smem_addr(smem_dst)), "l"(gmem_src), "l"(policy));
+                 : "r"(smem_addr(smem_dst)), "l"(gmem_src), "l"(policy)
+                 : "memory");
 #else
     static_cast<void>(policy);
     cp_async<16, Cache::cg>(smem_dst, gmem_src);
@@ -119,12 +124,14 @@ __device__ __forceinline__ void prefetch_l2(const void* address) {
     asm volatile("prefetch.global.L2 [%0];\n" ::"l"(address));
 }
 
-__device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n"); }
+__device__ __forceinline__ void cp_commit() {
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+}
 
 template <int Groups>
 __device__ __forceinline__ void cp_wait() {
     static_assert(Groups >= 0 && Groups <= 7, "cp_wait group count must fit the PTX immediate");
-    asm volatile("cp.async.wait_group %0;\n" : : "n"(Groups));
+    asm volatile("cp.async.wait_group %0;\n" : : "n"(Groups) : "memory");
 }
 
 template <int Bytes>

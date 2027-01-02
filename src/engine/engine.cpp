@@ -942,7 +942,7 @@ Engine& Engine::operator=(Engine&&) noexcept  = default;
 
 PreparedPrompt Engine::prepare(PromptInput input, const PreparationControl& control) const {
     auto pi  = std::make_unique<PreparedPrompt::Impl>();
-    pi->data = impl_->frontend_->prepare(input, control);
+    pi->data = impl_->frontend_->prepare(input, control, impl_->runtime_->has_vision());
     return PreparedPrompt(std::move(pi));
 }
 
@@ -958,7 +958,7 @@ std::vector<TokenId> Engine::tokenize_text(std::string_view text) const {
 }
 
 std::uint32_t Engine::count_tokens(PromptInput input, const PreparationControl& control) const {
-    return impl_->frontend_->prepare(input, control).summary.prompt_tokens;
+    return impl_->frontend_->count_tokens(input, control, impl_->runtime_->has_vision());
 }
 
 ModelSamplingDefaults Engine::sampling_defaults() const {

@@ -57,6 +57,13 @@ struct ProcessedImage {
 [[nodiscard]] ProcessedImage process_image_url(std::string_view url,
                                                const ImageProcessOptions& options = {});
 
+// Header-only image token count (reads PNG/JPEG/BMP/GIF/TGA/WebP dimensions without pixel decode).
+[[nodiscard]] std::int32_t count_image_tokens_bytes(const std::uint8_t* data, std::size_t size,
+                                                    const ImageProcessOptions& options = {});
+
+[[nodiscard]] std::int32_t count_image_tokens_url(std::string_view url,
+                                                  const ImageProcessOptions& options = {});
+
 // Reads a local image file and encodes it as a base64 data URI (for CLI --image).
 [[nodiscard]] std::string load_image_file_as_data_uri(const std::filesystem::path& path,
                                                       std::size_t max_bytes = 32ULL << 20);

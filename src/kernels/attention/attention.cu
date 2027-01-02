@@ -41,7 +41,8 @@ __device__ __forceinline__ int swz256b(int row, int seg16) {
 __device__ __forceinline__ void cp_async8(void* dst, const void* src, int src_bytes = 8) {
     asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;\n"
                  :
-                 : "r"(smem_addr(dst)), "l"(src), "r"(src_bytes));
+                 : "r"(smem_addr(dst)), "l"(src), "r"(src_bytes)
+                 : "memory");
 }
 
 __device__ __forceinline__ std::uint32_t pack_bf16x2_rn(float a, float b) {

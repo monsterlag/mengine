@@ -9,19 +9,18 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <csignal>
 #include <exception>
 #include <iostream>
+#include <mutex>
+#include <thread>
 
 namespace {
 
-std::atomic<mengine::serve::HttpServer*> g_server{nullptr};
+volatile std::sig_atomic_t g_stop_requested = 0;
 
-void handle_signal(int) {
-    if (auto* s = g_server.load()) {
-        s->stop();
-    }
-}
+void handle_signal(int) { g_stop_requested = 1; }
 
 } // namespace
 
@@ -41,6 +40,9 @@ int main(int argc, char** argv) {
     mengine::serve::configure_logging(options.log_level);
 
     try {
+        std::signal(SIGINT, handle_signal);
+        std::signal(SIGTERM, handle_signal);
+
         // Bind socket before loading weights so port conflicts fail immediately.
         mengine::serve::HttpServer server(options);
         if (!server.bind()) {
@@ -49,6 +51,10 @@ int main(int argc, char** argv) {
         }
 
         mengine::Engine engine(options.engine);
+        if (g_stop_requested != 0) {
+            spdlog::info("stop requested during load; exiting");
+            return 0;
+        }
         const auto load = engine.load_summary();
         const auto mem  = engine.memory_summary();
         constexpr double kGiB = double(1ULL << 30);
@@ -74,11 +80,12 @@ int main(int argc, char** argv) {
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
             spdlog::info("warmup complete in {:.2f}s", sec);
         }
+        if (g_stop_requested != 0) {
+            spdlog::info("stop requested during warmup; exiting");
+            return 0;
+        }
 
         server.attach(engine);
-        g_server.store(&server);
-        std::signal(SIGINT, handle_signal);
-        std::signal(SIGTERM, handle_signal);
         if (!options.api_key.empty()) {
             spdlog::info("bearer/x-api-key authentication enabled");
         }
@@ -88,8 +95,43 @@ int main(int argc, char** argv) {
                      options.port);
         spdlog::info("  Anthropic: POST http://{}:{}/v1/messages", options.host, options.port);
 
-        const bool ok = server.listen();
-        g_server.store(nullptr);
+        // Bridge async-signal-safe flag into server.stop() from a normal thread context,
+        // guaranteed to join before server/engine teardown.
+        struct SignalWatcher {
+            mengine::serve::HttpServer& srv;
+            std::mutex mu;
+            std::condition_variable cv;
+            bool done = false;
+            std::thread worker;
+
+            explicit SignalWatcher(mengine::serve::HttpServer& s)
+                : srv(s), worker([this]() {
+                      std::unique_lock<std::mutex> lk(mu);
+                      while (!done) {
+                          if (g_stop_requested != 0) {
+                              lk.unlock();
+                              srv.stop();
+                              return;
+                          }
+                          cv.wait_for(lk, std::chrono::milliseconds(50),
+                                      [this]() { return done; });
+                      }
+                  }) {}
+            ~SignalWatcher() {
+                {
+                    std::lock_guard<std::mutex> lk(mu);
+                    done = true;
+                }
+                cv.notify_all();
+                if (worker.joinable()) worker.join();
+            }
+        };
+
+        bool ok = false;
+        {
+            SignalWatcher watcher(server);
+            ok = server.listen();
+        }
         if (!ok) {
             spdlog::error("listen failed on {}:{}", options.host, options.port);
             return 1;
@@ -97,11 +139,9 @@ int main(int argc, char** argv) {
         spdlog::info("server stopped");
         return 0;
     } catch (const mengine::StartupError& e) {
-        g_server.store(nullptr);
         spdlog::critical("startup failed: {}", e.what());
         return e.exit_code();
     } catch (const std::exception& e) {
-        g_server.store(nullptr);
         spdlog::critical("{}", e.what());
         return 1;
     }

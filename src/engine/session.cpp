@@ -15,11 +15,12 @@ namespace mengine::engine {
 namespace {
 
 constexpr char kDiskMagic[8]                = {'M', 'E', 'K', 'V', '0', '0', '0', '1'};
-constexpr std::uint32_t kDiskVer            = 1;
+constexpr std::uint32_t kDiskVerV1          = 1;
+constexpr std::uint32_t kDiskVer            = 2;
 constexpr std::size_t kKeepDiskAncestors    = 1;
 constexpr std::size_t kMaxPendingDiskWrites = 2;
 
-struct DiskHeader {
+struct DiskHeaderV1 {
     char magic[8];
     std::uint32_t version;
     std::uint32_t flags;
@@ -31,10 +32,24 @@ struct DiskHeader {
     std::uint64_t num_tokens;
 };
 
+struct DiskHeaderV2 {
+    DiskHeaderV1 base;
+    std::uint64_t payload_checksum;
+};
+
 std::uint64_t fnv1a_tokens(std::span<const std::int32_t> toks) noexcept {
     std::uint64_t h = 14695981039346656037ULL;
     for (std::int32_t t : toks) {
         h ^= static_cast<std::uint64_t>(static_cast<std::uint32_t>(t));
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+std::uint64_t fnv1a_bytes(const std::uint8_t* data, std::size_t size) noexcept {
+    std::uint64_t h = 14695981039346656037ULL;
+    for (std::size_t i = 0; i < size; ++i) {
+        h ^= static_cast<std::uint64_t>(data[i]);
         h *= 1099511628211ULL;
     }
     return h;
@@ -450,35 +465,70 @@ void SessionStore::enable_disk_cache(const DiskCacheConfig& cfg) {
                 continue;
             }
             if (entry.path().extension() != ".mekv") continue;
-            std::ifstream in(entry.path(), std::ios::binary);
-            DiskHeader hdr{};
-            if (!in.read(reinterpret_cast<char*>(&hdr), sizeof(hdr))) continue;
-            if (std::memcmp(hdr.magic, kDiskMagic, 8) != 0 || hdr.version != kDiskVer) continue;
-            if (hdr.fingerprint != cfg.fingerprint || hdr.flags != want_flags ||
-                hdr.position <= 0 || hdr.num_tokens != std::uint64_t(hdr.position)) {
+            DiskHeaderV1 hdr{};
+            std::uint32_t hdr_bytes        = sizeof(DiskHeaderV1);
+            std::uint64_t payload_checksum = 0;
+            bool has_checksum              = false;
+            std::vector<std::int32_t> toks;
+            bool corrupt_ours              = false;
+            {
+                std::ifstream in(entry.path(), std::ios::binary);
+                if (!in.read(reinterpret_cast<char*>(&hdr), sizeof(hdr))) continue;
+                if (std::memcmp(hdr.magic, kDiskMagic, 8) != 0) continue;
+                if (hdr.version != kDiskVerV1 && hdr.version != kDiskVer) continue;
+                if (hdr.fingerprint != cfg.fingerprint || hdr.flags != want_flags) continue;
+
+                if (hdr.version == kDiskVer) {
+                    hdr_bytes    = sizeof(DiskHeaderV2);
+                    has_checksum = true;
+                    if (!in.read(reinterpret_cast<char*>(&payload_checksum),
+                                 sizeof(payload_checksum))) {
+                        corrupt_ours = true;
+                    }
+                }
+                const bool pos_ok =
+                    !corrupt_ours && hdr.position > 0 &&
+                    (cfg.max_context <= 0 || hdr.position < cfg.max_context) &&
+                    hdr.num_tokens == std::uint64_t(hdr.position) && hdr.payload_bytes > 0;
+                if (!pos_ok) {
+                    corrupt_ours = true;
+                } else {
+                    const std::uint64_t tok_bytes = hdr.num_tokens * sizeof(std::int32_t);
+                    const std::uint64_t fsz       = entry.file_size(ec);
+                    if (ec || fsz < hdr_bytes + tok_bytes ||
+                        (fsz - hdr_bytes - tok_bytes) != hdr.payload_bytes) {
+                        corrupt_ours = true;
+                    } else {
+                        toks.resize(std::size_t(hdr.num_tokens));
+                        if (!in.read(reinterpret_cast<char*>(toks.data()),
+                                     std::streamsize(tok_bytes)) ||
+                            fnv1a_tokens(toks) != hdr.prefix_hash) {
+                            corrupt_ours = true;
+                        }
+                    }
+                }
+            }
+            if (corrupt_ours) {
+                spdlog::warn("Removing corrupt/truncated disk KV file: {}", entry.path().string());
+                to_unlink.push_back(entry.path());
                 continue;
             }
-            std::vector<std::int32_t> toks(std::size_t(hdr.num_tokens));
-            if (!in.read(reinterpret_cast<char*>(toks.data()),
-                         std::streamsize(toks.size() * sizeof(std::int32_t)))) {
-                continue;
-            }
-            if (fnv1a_tokens(toks) != hdr.prefix_hash) continue;
             const std::uint64_t fsz = entry.file_size(ec);
-            if (ec || fsz < sizeof(hdr) + toks.size() * sizeof(std::int32_t) + hdr.payload_bytes) {
-                continue;
-            }
+            if (ec) continue;
             std::error_code mt_ec;
             const auto mt = entry.last_write_time(mt_ec);
 
             DiskEntry de{};
-            de.id             = next_disk_id_++;
-            de.path           = entry.path();
-            de.position       = hdr.position;
-            de.prefix_hash    = hdr.prefix_hash;
-            de.snapshot_bytes = hdr.payload_bytes;
-            de.file_bytes     = fsz;
-            de.tokens         = std::move(toks);
+            de.id               = next_disk_id_++;
+            de.path             = entry.path();
+            de.position         = hdr.position;
+            de.header_bytes     = hdr_bytes;
+            de.prefix_hash      = hdr.prefix_hash;
+            de.payload_checksum = payload_checksum;
+            de.has_checksum     = has_checksum;
+            de.snapshot_bytes   = hdr.payload_bytes;
+            de.file_bytes       = fsz;
+            de.tokens           = std::move(toks);
             items.push_back(
                 LoadedItem{std::move(de), mt_ec ? std::filesystem::file_time_type{} : mt});
         }
@@ -599,7 +649,7 @@ bool SessionStore::enqueue_disk_payload(std::int32_t pos, std::span<const std::i
     const auto prefix      = seq.subspan(0, std::size_t(pos));
     const std::uint64_t ph = fnv1a_tokens(prefix);
     const std::uint64_t need_file =
-        sizeof(DiskHeader) + prefix.size() * sizeof(std::int32_t) + payload->size();
+        sizeof(DiskHeaderV2) + prefix.size() * sizeof(std::int32_t) + payload->size();
 
     {
         std::lock_guard<std::mutex> lk(disk_mu_);
@@ -651,7 +701,7 @@ bool SessionStore::save_disk_branch(const model::ModelRuntime& rt,
     const std::size_t nb   = rt.snapshot_full_bytes(pos);
     if (nb == 0) return false;
     const std::uint64_t need_file =
-        sizeof(DiskHeader) + prefix.size() * sizeof(std::int32_t) + nb;
+        sizeof(DiskHeaderV2) + prefix.size() * sizeof(std::int32_t) + nb;
 
     // Fast pre-check under disk_mu_ before doing any GPU->Host transfer.
     {
@@ -708,24 +758,28 @@ void SessionStore::disk_writer_loop() {
 void SessionStore::write_disk_job(PendingDiskWrite job) {
     const std::size_t nb = job.payload ? job.payload->size() : 0;
     const std::uint64_t need_file =
-        sizeof(DiskHeader) + job.tokens.size() * sizeof(std::int32_t) + nb;
+        sizeof(DiskHeaderV2) + job.tokens.size() * sizeof(std::int32_t) + nb;
 
     std::ostringstream fn;
     fn << "kv_" << std::hex << job.prefix_hash << "_" << std::dec << job.position << ".mekv";
     const auto final_path = disk_cfg_.dir / fn.str();
     const auto tmp_path   = disk_cfg_.dir / (fn.str() + ".tmp");
 
-    DiskHeader hdr{};
-    std::memcpy(hdr.magic, kDiskMagic, 8);
-    hdr.version       = kDiskVer;
-    hdr.flags         = (std::uint32_t(disk_cfg_.kv_format) & 0xffu) |
-                        ((std::uint32_t(disk_cfg_.dflash) & 1u) << 8);
-    hdr.fingerprint   = disk_cfg_.fingerprint;
-    hdr.position      = job.position;
-    hdr.max_context   = disk_cfg_.max_context;
-    hdr.prefix_hash   = job.prefix_hash;
-    hdr.payload_bytes = nb;
-    hdr.num_tokens    = job.tokens.size();
+    const std::uint64_t payload_crc =
+        (nb > 0) ? fnv1a_bytes(job.payload->data(), nb) : 0ULL;
+
+    DiskHeaderV2 hdr{};
+    std::memcpy(hdr.base.magic, kDiskMagic, 8);
+    hdr.base.version       = kDiskVer;
+    hdr.base.flags         = (std::uint32_t(disk_cfg_.kv_format) & 0xffu) |
+                             ((std::uint32_t(disk_cfg_.dflash) & 1u) << 8);
+    hdr.base.fingerprint   = disk_cfg_.fingerprint;
+    hdr.base.position      = job.position;
+    hdr.base.max_context   = disk_cfg_.max_context;
+    hdr.base.prefix_hash   = job.prefix_hash;
+    hdr.base.payload_bytes = nb;
+    hdr.base.num_tokens    = job.tokens.size();
+    hdr.payload_checksum   = payload_crc;
 
     bool write_ok = false;
     {
@@ -780,7 +834,10 @@ void SessionStore::write_disk_job(PendingDiskWrite job) {
                 de.id                      = next_disk_id_++;
                 de.path                    = final_path;
                 de.position                = job.position;
+                de.header_bytes            = sizeof(DiskHeaderV2);
                 de.prefix_hash             = job.prefix_hash;
+                de.payload_checksum        = payload_crc;
+                de.has_checksum            = true;
                 de.snapshot_bytes          = nb;
                 de.file_bytes              = need_file;
                 de.last_use                = ++disk_clock_;
@@ -824,45 +881,111 @@ void SessionStore::write_disk_job(PendingDiskWrite job) {
     }
 }
 
-std::int32_t SessionStore::restore_disk(model::ModelRuntime& rt, std::uint64_t disk_id) {
-    struct RestoreGuard {
-        SessionStore& store;
-        ~RestoreGuard() {
-            std::lock_guard<std::mutex> lk(store.disk_mu_);
-            store.restore_protect_id_ = 0;
-        }
-    };
+bool SessionStore::read_disk_payload(std::uint64_t disk_id,
+                                     std::vector<std::uint8_t>& out_payload,
+                                     std::int32_t& out_pos) {
+    out_payload.clear();
+    out_pos = 0;
 
-    // Declare guard before `in` so the file stream closes before protection is cleared (safe on
-    // both POSIX and Windows, where unlinking an open handle fails with sharing violation).
-    RestoreGuard guard{*this};
-    std::ifstream in;
-    std::size_t off            = 0;
-    std::size_t snapshot_bytes = 0;
-    std::int32_t pos           = 0;
+    std::filesystem::path entry_path;
+    std::size_t off                = 0;
+    std::size_t snapshot_bytes     = 0;
+    std::int32_t pos               = 0;
+    std::uint64_t expected_crc     = 0;
+    bool has_checksum              = false;
+    bool found                     = false;
+    bool failed                    = false;
+    std::string fail_reason;
 
     {
-        std::lock_guard<std::mutex> lk(disk_mu_);
-        for (auto& de : disk_entries_) {
-            if (de.id != disk_id) continue;
-            in.open(de.path, std::ios::binary);
-            if (!in) return 0;
-            restore_protect_id_ = de.id;
-            off                 = sizeof(DiskHeader) + de.tokens.size() * sizeof(std::int32_t);
-            snapshot_bytes      = std::size_t(de.snapshot_bytes);
-            pos                 = de.position;
-            de.last_use         = ++disk_clock_;
-            break;
-        }
-    }
-    if (!in || pos <= 0) return 0;
+        struct RestoreGuard {
+            SessionStore& store;
+            ~RestoreGuard() {
+                std::lock_guard<std::mutex> lk(store.disk_mu_);
+                store.restore_protect_id_ = 0;
+            }
+        };
 
-    in.seekg(std::streamoff(off));
-    std::vector<std::uint8_t> payload(snapshot_bytes);
-    if (!in.read(reinterpret_cast<char*>(payload.data()), std::streamsize(payload.size()))) {
+        // Declare guard before `in` so the file stream closes before protection is cleared
+        // (and before any corrupt-file unlink — required on Windows).
+        RestoreGuard guard{*this};
+        std::ifstream in;
+
+        {
+            std::lock_guard<std::mutex> lk(disk_mu_);
+            for (auto& de : disk_entries_) {
+                if (de.id != disk_id) continue;
+                found        = true;
+                entry_path   = de.path;
+                pos          = de.position;
+                expected_crc = de.payload_checksum;
+                has_checksum = de.has_checksum;
+                off = std::size_t(de.header_bytes) + de.tokens.size() * sizeof(std::int32_t);
+                snapshot_bytes = std::size_t(de.snapshot_bytes);
+                in.open(de.path, std::ios::binary);
+                if (!in) {
+                    failed      = true;
+                    fail_reason = "open failed";
+                    break;
+                }
+                restore_protect_id_ = de.id;
+                de.last_use         = ++disk_clock_;
+                break;
+            }
+        }
+        if (!found) return false;
+        if (!failed && pos > 0) {
+            in.seekg(std::streamoff(off));
+            out_payload.resize(snapshot_bytes);
+            if (!in.read(reinterpret_cast<char*>(out_payload.data()),
+                         std::streamsize(out_payload.size()))) {
+                failed      = true;
+                fail_reason = "truncated payload read";
+            } else if (has_checksum &&
+                       fnv1a_bytes(out_payload.data(), out_payload.size()) != expected_crc) {
+                failed      = true;
+                fail_reason = "payload checksum mismatch";
+            }
+        } else if (!failed) {
+            failed      = true;
+            fail_reason = "invalid position";
+        }
+        in.close();
+    }
+
+    if (failed) {
+        out_payload.clear();
+        std::filesystem::path to_remove;
+        {
+            std::lock_guard<std::mutex> lk(disk_mu_);
+            for (auto it = disk_entries_.begin(); it != disk_entries_.end(); ++it) {
+                if (it->id == disk_id) {
+                    disk_bytes_ -= it->file_bytes;
+                    to_remove = it->path;
+                    disk_entries_.erase(it);
+                    break;
+                }
+            }
+        }
+        if (!to_remove.empty()) {
+            std::error_code ec;
+            std::filesystem::remove(to_remove, ec);
+            spdlog::warn("Evicted and removed corrupt disk KV file {} ({})", to_remove.string(),
+                         fail_reason);
+        }
+        return false;
+    }
+
+    out_pos = pos;
+    return true;
+}
+
+std::int32_t SessionStore::restore_disk(model::ModelRuntime& rt, std::uint64_t disk_id) {
+    std::vector<std::uint8_t> payload;
+    std::int32_t pos = 0;
+    if (!read_disk_payload(disk_id, payload, pos) || pos <= 0) {
         return 0;
     }
-    in.close();
     rt.restore_full_from(payload.data(), payload.size(), pos);
     clear();
     take(rt);
